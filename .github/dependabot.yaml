@@ -24,17 +24,3 @@ updates:
     labels:
       - "lang: python"
       - "part: dependencies"
-
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "monthly"
-    cooldown:
-      default-days: 7
-    groups:
-      rust:
-        patterns:
-          - "*"
-    labels:
-      - "lang: rust"
-      - "part: dependencies"

@@ -1,4 +1,4 @@
-`polars-io-tools` is written in Python and Rust. While prebuilt wheels are provided for end users, it is also straightforward to build `polars-io-tools` from either the Python [source distribution](https://packaging.python.org/en/latest/specifications/source-distribution-format/) or the GitHub repository.
+`polars-io-tools` is written in Python. While prebuilt wheels are provided for end users, it is also straightforward to build `polars-io-tools` from either the Python [source distribution](https://packaging.python.org/en/latest/specifications/source-distribution-format/) or the GitHub repository.
 
 - [Make commands](#make-commands)
 - [Prerequisites](#prerequisites)
@@ -36,10 +36,6 @@ git clone https://github.com/Point72/polars-io-tools.git
 cd polars-io-tools
 ```
 
-## Install Rust
-
-Follow the instructions for [installing Rust](https://rustup.rs) for your system.
-
 ## Install Python dependencies
 
 Python build and develop dependencies are specified in the `pyproject.toml`, but you can manually install them:
@@ -65,8 +61,6 @@ make build
 | Language | Linter      | Autoformatter | Description |
 | :------- | :---------- | :------------ | :---------- |
 | Python   | `ruff`      | `ruff`        | Style       |
-| Python   | `ruff`      | `ruff`        | Imports     |
-| Rust     | `clippy`    | `clippy`      | Style       |
 | Markdown | `mdformat`  | `mdformat`    | Style       |
 | Markdown | `codespell` |               | Spelling    |
 
@@ -80,18 +74,6 @@ make lint-py
 
 ```bash
 make fix-py
-```
-
-**Rust Linting**
-
-```bash
-make lint-rs
-```
-
-**Rust Autoformatting**
-
-```bash
-make fix-rs
 ```
 
 **Documentation Linting**
@@ -108,7 +90,7 @@ make fix-docs
 
 ## Testing
 
-`polars-io-tools` has both Python and JavaScript tests. The bulk of the functionality is tested in Python, which can be run via `pytest`. First, install the Python development dependencies with
+`polars-io-tools` has extensive Python tests. The tests can be run via `pytest`. First, install the Python development dependencies with
 
 ```bash
 make develop
@@ -117,7 +99,7 @@ make develop
 **Python**
 
 ```bash
-make test-py
+make test
 ```
 
 The property tests use [Hypothesis](https://hypothesis.readthedocs.io), which the `develop` extra
@@ -134,9 +116,3 @@ a blob to reproduce a failure with `@reproduce_failure`.
 
 Tests marked `gap` pin a pushdown that Polars could perform but does not, so that a change in
 Polars shows up as a test failure. Select them with `-m gap`.
-
-**Rust**
-
-```bash
-make test-rs
-```

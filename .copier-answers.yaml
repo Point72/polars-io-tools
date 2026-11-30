@@ -2,8 +2,7 @@
 _commit: 5ff720b
 _src_path: https://github.com/python-project-templates/base.git
 add_docs: false
-add_extension: rust
-add_pyodide: false
+add_extension: python
 add_wiki: true
 email: OpenSource@point72.com
 github: Point72
