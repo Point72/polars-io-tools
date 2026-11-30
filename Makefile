@@ -1,35 +1,18 @@
 #########
 # BUILD #
 #########
-.PHONY: develop-py develop-rs develop
-develop-py:
+.PHONY: develop build install
+
+develop:  ## install dependencies and build library
 	uv pip install -e .[develop]
 
-develop-rs:
-	make -C rust develop
-
-develop: develop-rs develop-py  ## setup project for development
-
-.PHONY: requirements-py requirements-rs requirements
-requirements-py:  ## install prerequisite python build requirements
+requirements:  ## install prerequisite python build requirements
 	uv pip install -r pyproject.toml --extra develop
 
-requirements-rs:  ## install prerequisite rust build requirements
-	make -C rust requirements
+build:  ## build the python library
+	python -m build -n
 
-requirements: requirements-rs requirements-py  ## setup project for development
-
-.PHONY: build-py build-rs build
-build-py:
-	python -m build -w -n
-
-build-rs:
-	make -C rust build
-
-build: build-rs build-py  ## build the project
-
-.PHONY: install
-install:  ## install python library
+install:  ## install library
 	uv pip install .
 
 ##########
@@ -55,38 +38,27 @@ dockerdown:  ## spin down docker compose services for integration testing
 #########
 # LINTS #
 #########
-.PHONY: lint-py lint-rs lint-docs lint lints
-lint-py:  ## run python linter with ruff
+.PHONY: lint-py lint-docs fix-py fix-docs lint lints fix format
+
+lint-py:  ## lint python with ruff
 	python -m ruff check polars_io_tools
 	python -m ruff format --check polars_io_tools
-
-lint-rs:  ## run rust linter
-	make -C rust lint
 
 lint-docs:  ## lint docs with mdformat and codespell
 	python -m mdformat --check README.md docs/wiki/
 	python -m codespell_lib README.md docs/wiki/
 
-lint: lint-rs lint-py lint-docs  ## run project linters
-
-# alias
-lints: lint
-
-.PHONY: fix-py fix-rs fix-docs fix format
-fix-py:  ## fix python formatting with ruff
+fix-py:  ## autoformat python code with ruff
 	python -m ruff check --fix polars_io_tools
 	python -m ruff format polars_io_tools
-
-fix-rs:  ## fix rust formatting
-	make -C rust fix
 
 fix-docs:  ## autoformat docs with mdformat and codespell
 	python -m mdformat README.md docs/wiki/
 	python -m codespell_lib --write README.md docs/wiki/
 
-fix: fix-rs fix-py fix-docs  ## run project autoformatters
-
-# alias
+lint: lint-py lint-docs  ## run all linters
+lints: lint
+fix: fix-py fix-docs  ## run all autoformatters
 format: fix
 
 ################
@@ -102,38 +74,21 @@ check-types:  ## check python types with ty
 
 checks: check-dist
 
-# alias
+# Alias
 check: checks
 
 #########
 # TESTS #
 #########
-.PHONY: test-py tests-py coverage-py
-test-py:  ## run python tests
+.PHONY: test coverage tests
+
+test:  ## run python tests
 	python -m pytest -v polars_io_tools/tests
 
-# alias
-tests-py: test-py
-
-coverage-py:  ## run python tests and collect test coverage
+coverage:  ## run tests and collect test coverage
 	python -m pytest -v polars_io_tools/tests --cov=polars_io_tools --cov-report term-missing --cov-report xml
 
-.PHONY: test-rs tests-rs coverage-rs
-test-rs:  ## run rust tests
-	make -C rust test
-
-# alias
-tests-rs: test-rs
-
-coverage-rs:  ## run rust tests and collect test coverage
-	make -C rust coverage
-
-.PHONY: test coverage tests
-test: test-py test-rs  ## run all tests
-
-coverage: coverage-py coverage-rs  ## run all tests and collect test coverage
-
-# alias
+# Alias
 tests: test
 
 ###########
@@ -156,21 +111,15 @@ major:  ## bump a major version
 ########
 # DIST #
 ########
-.PHONY: dist-py-wheel dist-py-sdist dist-rs dist-check dist publish
+.PHONY: dist dist-build dist-sdist dist-local-wheel publish
 
-dist-py-wheel:  ## build python wheel
-	python -m cibuildwheel --output-dir dist
-
-dist-py-sdist:  ## build python sdist
-	python -m build --sdist -o dist
-
-dist-rs:  ## build rust dists
-	make -C rust dist
+dist-build:  # build python dists
+	python -m build -w -s
 
 dist-check:  ## run python dist checker with twine
 	python -m twine check dist/*
 
-dist: clean build dist-rs dist-py-wheel dist-py-sdist dist-check  ## build all dists
+dist: clean dist-build dist-check  ## build all dists
 
 publish: dist  ## publish python assets
 
