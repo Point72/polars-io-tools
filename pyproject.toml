@@ -110,6 +110,7 @@ replace = 'version = "{new_version}"'
 
 [tool.coverage.run]
 branch = true
+core = "sysmon"
 omit = [
     "polars_io_tools/tests/integration/",
 ]
