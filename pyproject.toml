@@ -112,7 +112,7 @@ replace = 'version = "{new_version}"'
 branch = true
 core = "sysmon"
 omit = [
-    "polars_io_tools/tests/integration/",
+    "polars_io_tools/tests/*",
 ]
 
 [tool.coverage.report]
@@ -122,7 +122,7 @@ exclude_also = [
     "@(abc\\.)?abstractmethod",
 ]
 ignore_errors = true
-fail_under = 50
+fail_under = 85
 
 [tool.hatch.build]
 artifacts = []
