@@ -1454,7 +1454,7 @@ def test_integral_float_without_float32_consumer_pushes_equality():
     assert pl.DataFrame({"x": [2**24, 2**24 + 1, None]}).filter(expr)["x"].to_list() == [2**24]
 
 
-@pytest.mark.parametrize("pred", [pl.lit(False), pl.lit(None, dtype=pl.Boolean)], ids=["false", "null"])
+@pytest.mark.parametrize("pred", [pl.lit(False), pl.lit(None, dtype=pl.Boolean), pl.lit(None).cast(pl.Boolean)], ids=["false", "null", "null_cast"])
 def test_constant_false_predicate_reads_nothing(pred):
     from polars.io.plugins import register_io_source
 

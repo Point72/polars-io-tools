@@ -208,7 +208,9 @@ class RestrictPredicateVisitor(ExprVisitor[pl.Expr | None]):
         self.default_visit(node)
         if self.result is not None:
             return
-        if node.dtype == pl.Boolean and _is_boolean(node.input):
+        if node.dtype == pl.Boolean and node.can_extract_literal and (node.value is None or isinstance(node.value, bool)):
+            self.result = ~node.expr if self.negated else node.expr
+        elif node.dtype == pl.Boolean and _is_boolean(node.input):
             # If casting a boolean expression to boolean, process the underlying expression for restriction.
             # The result of visiting node.input will be stored in self.result.
             self.visit(node.input)

@@ -30,7 +30,7 @@ classifiers = [
 
 dependencies = [
     "packaging",
-    "polars>=1.8,<3",
+    "polars>=1.37.1,<3",
     "portion",
     "pydantic",
 ]

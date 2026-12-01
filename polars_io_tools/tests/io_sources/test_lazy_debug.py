@@ -10,9 +10,11 @@ import polars_io_tools.io_sources  # noqa: F401
 from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars, assert_translated_text
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
+from polars_io_tools.tests.helpers.polars_versions import polars_has
 
 TWO_COLUMN_FRAME = pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
 NOTHING_PUSHED_MESSAGE = "debug called with `with_columns=None`, `predicate=None`, `n_rows=None`"
+ALL_COLUMNS_SELECTED = "`with_columns=None`" if polars_has("full_projection_not_pushed") else "`with_columns=['a', 'b']`"
 
 
 def _assert_debug_output(caplog, capsys, op, log_level, *fragments):
@@ -38,7 +40,7 @@ def test_debug_head(caplog, capsys):
         lambda lf: lf.head(5).filter(pl.col("a") > 1).select(["a", "b"]),
         logging.INFO,
         "debug called with",
-        "`with_columns=None`",
+        ALL_COLUMNS_SELECTED,
         "`n_rows=5`",
     )
 
@@ -50,7 +52,7 @@ def test_debug_filter(caplog, capsys):
         lambda lf: lf.filter(pl.col("a") > 1).select(["a", "b"]),
         logging.INFO,
         "debug called with",
-        "`with_columns=None`",
+        ALL_COLUMNS_SELECTED,
         '`predicate=[(col("a")) > (1)]`',
     )
 
