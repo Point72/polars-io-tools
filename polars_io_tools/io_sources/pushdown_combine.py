@@ -42,7 +42,9 @@ from typing import Any
 import polars as pl
 import portion
 
-from .base import LiteralNode, get_parsed_expr
+from .._compat import POLARS_PANICS_ON_MIXED_TEMPORAL_BETWEEN
+from .base import BaseExprNode, CastNode, FunctionNode, LiteralNode, get_parsed_expr
+from .enum import BooleanFunctionType
 from .range_visitor import (
     _convert_interval_to_polars_expr,
     _extend_dates_to_full_datetimes,
@@ -734,6 +736,24 @@ def _member_enclosure(
     return enclosure
 
 
+# The next two helpers are used only on polars 1.42.x; see POLARS_PANICS_ON_MIXED_TEMPORAL_BETWEEN.
+def _has_is_between(node: BaseExprNode) -> bool:
+    """Whether ``node`` or one of its inputs is an ``is_between``."""
+    if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.IS_BETWEEN:
+        return True
+    return any(_has_is_between(child) for child in node.get_children())
+
+
+def _mixes_dates_and_datetimes(interval: portion.Interval, source_dtype: pl.DataType) -> bool:
+    """Whether ``interval`` has a ``datetime`` bound while the source column holds dates, or a ``date`` bound while it holds datetimes."""
+    if not _is_temporal_dtype(source_dtype):
+        return False
+    holds_datetimes = isinstance(source_dtype, pl.Datetime)
+    return any(
+        isinstance(bound, date) and isinstance(bound, datetime) != holds_datetimes for atomic in interval for bound in (atomic.lower, atomic.upper)
+    )
+
+
 def _is_unbounded(interval: portion.Interval) -> bool:
     """Whether ``interval`` is the whole temporal domain (no filter narrower than all rows)."""
     return interval == portion.open(-portion.inf, portion.inf)
@@ -1134,10 +1154,11 @@ def pushdown_combine(
         #
         # A constant false (or null) predicate keeps no rows, so no source needs to be read.
         keeps_nothing = (
-            isinstance(parsed_predicate, LiteralNode)
+            isinstance(parsed_predicate, (LiteralNode, CastNode))
             and parsed_predicate.can_extract_literal
             and (parsed_predicate.value is False or parsed_predicate.value is None)
         )
+        mixed_between_panics = POLARS_PANICS_ON_MIXED_TEMPORAL_BETWEEN and parsed_predicate is not None and _has_is_between(parsed_predicate)
         filtered_sources: dict[str, pl.LazyFrame] = {}
         for source_name, (source_lf, specs) in sources.items():
             if keeps_nothing:
@@ -1158,7 +1179,19 @@ def pushdown_combine(
                 if not isinstance(spec, IntervalFilterSpec) and (source_col := _get_source_col(output_col, spec)) in source_schema:
                     groups.setdefault(source_col, []).append((output_col, spec))
             handled: set[str] = set()
+            if mixed_between_panics:
+                # NOTE, polars 1.42.x only: a pushed filter holds values of the source column's type. Next to an is_between
+                # of the query on the other type it makes 1.42.0 and 1.42.1 panic, so nothing is pushed for a column the
+                # query compares with the other type. The source reads more rows, but the result is the same: the
+                # original predicate is still applied after combine.
+                handled.update(
+                    source_col
+                    for source_col, members in groups.items()
+                    if any(o in extracted_ranges and _mixes_dates_and_datetimes(extracted_ranges[o], source_schema[source_col]) for o, _ in members)
+                )
             for source_col, members in groups.items():
+                if source_col in handled:
+                    continue
                 is_handled, group_filter = _window_group_filter(members, source_col, source_schema[source_col], extracted_values, extracted_ranges)
                 if not is_handled:
                     continue

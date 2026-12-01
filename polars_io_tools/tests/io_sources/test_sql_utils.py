@@ -33,6 +33,7 @@ from polars_io_tools.io_sources.sql_utils import (
 )
 from polars_io_tools.tests.helpers.assertions import assert_translated_text, sql_text
 from polars_io_tools.tests.helpers.cases import as_params, epoch_ns
+from polars_io_tools.tests.helpers.polars_versions import xfail_unless_polars_has
 
 
 @pytest.fixture
@@ -421,6 +422,7 @@ def test_visit_literal_skips_pushdown_when_precision_unrecoverable(monkeypatch):
     assert convert_predicate_to_sql(pl.col("ts") >= datetime(2026, 1, 15, tzinfo=UTC), "clickhouse") is None
 
 
+@xfail_unless_polars_has("pushes_ns_equality_as_is_between")
 def test_nanosecond_datetime_pushdown_clickhouse_preserves_precision():
     """Equality on a ``Datetime(ns)`` column reaches the source as an ``is_between`` whose bounds share a microsecond.
 

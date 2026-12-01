@@ -2206,6 +2206,38 @@ def test_write_batch_size_splits_sinks_below_open_sink_cap(tmp_path, monkeypatch
     assert len(sinks) == -(-6 * len(syms) // 4)
 
 
+def _nested_loop_join_inputs():
+    left = pl.LazyFrame({"date": pl.date_range(SEPTEMBER_1_2026, datetime.date(2026, 9, 5), eager=True), "v": [1, 2, 3, 4, 5]})
+    right = pl.LazyFrame({"w": [1, 4], "sym": ["A", "B"]})
+    condition = ((pl.col("v") == 1) & (pl.col("sym") == "A")) | ((pl.col("v") == 2) & (pl.col("sym") == "B"))
+    return left, right, condition
+
+
+@pytest.mark.parametrize("shape", ["join_where", "filtered_cross_join", "concat", "shared_subplan"])
+def test_cache_write_applies_nested_loop_join_predicate(tmp_path, shape):
+    left, right, condition = _nested_loop_join_inputs()
+    source = left.join(right, how="cross").filter(condition)
+    if shape == "join_where":
+        source = left.join_where(right, pl.col("v") != pl.col("w"))
+    elif shape == "concat":
+        source = pl.concat([source, left.join(right, how="cross").filter((pl.col("v") < pl.col("w")) | (pl.col("v") == 5))])
+    elif shape == "shared_subplan":
+        source = source.join(source.group_by("date").len(), on="date")
+    assert "NESTED LOOP JOIN" in source.explain()
+    expected = source.collect()
+    for _ in range(2):
+        out = cache_parquet(source, tmp_path, "date", time_unit="daily").collect()
+        assert_frame_equal(out, expected, check_row_order=False, check_column_order=False)
+
+
+def test_write_bounding_columns_bounds_a_cross_join(tmp_path):
+    left, right, condition = _nested_loop_join_inputs()
+    source = left.join(right, how="cross")
+    cache_parquet(source, tmp_path, "date", write_bounding_columns=["v", "sym"]).filter(condition).collect()
+    on_disk = pl.concat([pl.read_parquet(path) for path in tmp_path.rglob("*.parquet")])
+    assert_frame_equal(on_disk.select("date", "v", "sym"), source.filter(condition).select("date", "v", "sym").collect(), check_row_order=False)
+
+
 @pytest.mark.parametrize("refresh", [False, True], ids=["first_write", "refresh"])
 def test_write_batch_size_keeps_batches_written_before_a_failure(tmp_path, set_now, monkeypatch, refresh):
     kwargs = {"time_unit": "daily", "ttl": timedelta(hours=1)}

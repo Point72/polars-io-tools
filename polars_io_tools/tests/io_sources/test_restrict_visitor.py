@@ -514,3 +514,13 @@ def test_negated_ternary_end_to_end():
     pred = ~pl.when(pl.col("k2") == 1).then(pl.col("k") > 1).otherwise((pl.col("k") > 0) & (pl.col("x") > 100))
     lf = cpl.concat_named({key: df.lazy() for key, df in frames.items()}, [("k", pl.Int64), ("k2", pl.Int64)])
     assert_matches_plain_polars(lf, lf.collect().lazy(), pred)
+
+
+@pytest.mark.parametrize("value", [None, False, True])
+@pytest.mark.parametrize("negated", [False, True])
+def test_constant_boolean_cast_is_kept(value, negated):
+    constant = pl.lit(value).cast(pl.Boolean)
+    restricted = restrict_expr_to_columns(~constant if negated else constant, ["a"])
+    assert restricted is not None
+    expected = value if value is None or not negated else not value
+    assert pl.select(restricted).item() is expected

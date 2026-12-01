@@ -30,7 +30,12 @@ from pydantic import GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 
-from .._compat import POLARS_HAS_PARTITION_BY, POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
+from .._compat import (
+    POLARS_DECODES_FILE_URIS,
+    POLARS_HAS_PARTITION_BY,
+    POLARS_SINK_DROPS_JOIN_PREDICATES,
+    POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN,
+)
 from .dnf_visitor import ColumnConstraintAnalyzer, DNFClause, convert_expr_to_dnf
 from .range_visitor import _convert_atomic_interval_to_polars_expr, convert_expr_to_datetime_range
 from .restrict_visitor import restrict_expr_to_columns
@@ -79,9 +84,15 @@ def _prepare_lf_for_sink_from_io_source(lf: pl.LazyFrame) -> pl.LazyFrame:
         return lf
     plan = lf.explain(optimized=False)
     has_python_scan = "PYTHON SCAN" in plan or "PYTHON[" in plan
-    if pl.thread_pool_size() > 1 and not has_python_scan:
+    if pl.thread_pool_size() > 1 and not has_python_scan and not _sink_drops_join_predicate(lf):
         return lf
     return lf.collect().lazy()
+
+
+def _sink_drops_join_predicate(lf: pl.LazyFrame) -> bool:
+    # Such a sink would silently cache rows that the query filters out, so the caller collects the query first, which
+    # applies the predicate. This includes polars 1.42.0 and 1.42.1; see POLARS_SINK_DROPS_JOIN_PREDICATES.
+    return POLARS_SINK_DROPS_JOIN_PREDICATES and "NESTED LOOP JOIN" in lf.explain()
 
 
 # Polars' default cap on how many partition sinks may be open at once (the
@@ -310,7 +321,9 @@ def _strftime_from_template(tmpl: str) -> str:
 
 
 def _cache_file_uri(time_unit_dir: str, key: str) -> str:
-    path = quote(key, safe="/") if POLARS_HAS_PARTITION_BY and urlparse(time_unit_dir).scheme in {"file", "s3", "s3a"} else key
+    scheme = urlparse(time_unit_dir).scheme
+    is_quoted = POLARS_DECODES_FILE_URIS if scheme == "file" else scheme in {"s3", "s3a"}
+    path = quote(key, safe="/") if POLARS_HAS_PARTITION_BY and is_quoted else key
     return f"{time_unit_dir}/{path}.parquet"
 
 
