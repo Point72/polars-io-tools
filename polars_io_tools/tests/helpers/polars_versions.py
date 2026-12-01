@@ -29,7 +29,7 @@ POLARS_BEHAVIORS: dict[str, tuple[str, str]] = {
     "join_asof_null_by_unmatched": ("1.44.0", "join_asof no longer matches a null by key"),
     "cross_joins_filtered_sources": ("1.44.0", "a cross join of two IO sources filtered on a null key returns the right rows"),
     "is_in_coerces_temporal_units": ("2.0.0", "is_in compares a temporal list in the column's unit, as equality does (polars#22824)"),
-    "ns_literal_min_overflows": ("2.0.0", "re-reading a nanosecond literal near the Int64 minimum overflows"),
+    "ns_literal_min_overflows": ("2.1.0", "re-reading a nanosecond literal near the Int64 minimum overflows"),
     "pushes_widening_cast": ("2.1.0", "a filter above a widening cast reaches the source (polars#23369)"),
     "pushes_forward_asof_filter": ("2.1.0", "a filter after a forward join_asof reaches the right source"),
     "simplifies_eq_true": ("2.1.0", "a filter col == True reaches the source as col"),
