@@ -19,7 +19,7 @@ import polars as pl
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 
-from polars_io_tools.io_sources.base import BinaryExprNode, FunctionNode, get_parsed_expr
+from polars_io_tools.io_sources.base import BinaryExprNode, ColumnNode, FunctionNode, get_parsed_expr
 from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
 
 __all__ = ("PredicateAnalyzer", "PredicateTracker", "io_source_assert")
@@ -580,9 +580,20 @@ class PredicateAnalyzer:
 
         return is_matching_eq, is_matching_is_in
 
+    def _find_boolean_column_filters(self, col_name: str, node: Any) -> list[Any]:
+        """Find ``col`` and ``col.not()`` terms joined to ``node`` only by ``&`` and ``|``, which Polars 2.1+ pushes for ``col == True``/``False``.
+
+        ``&`` and ``|`` reject integer operands in a filter, so the column is Boolean there. ``any_horizontal`` and
+        ``all_horizontal`` (``LOGICAL_OR``/``LOGICAL_AND``) accept integers, so they are not searched.
+        """
+        if isinstance(node, BinaryExprNode) and node.op in (OperatorType.AND, OperatorType.OR):
+            return self._find_boolean_column_filters(col_name, node.left) + self._find_boolean_column_filters(col_name, node.right)
+        column = node.inputs[0] if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.NOT else node
+        return [node] if isinstance(column, ColumnNode) and column.name == col_name else []
+
     def find_discrete_filter(self, col_name: str) -> Any | None:
         """
-        Find a discrete filter (EQ or IS_IN) on the given column.
+        Find a discrete filter (EQ, IS_IN or a Boolean column) on the given column.
 
         Returns only the first matching filter. Use `find_discrete_filters` to get all.
 
@@ -600,16 +611,20 @@ class PredicateAnalyzer:
 
     def find_discrete_filters(self, col_name: str) -> list[Any]:
         """
-        Find all discrete filters (EQ or IS_IN) on the given column.
+        Find all discrete filters (EQ, IS_IN or a Boolean column) on the given column.
 
-        Filters are returned in the order they appear in the predicate tree
+        A Boolean column filter is a bare ``col`` (``col == True``) or ``col.not()``
+        (``col == False``) combined with the rest of the predicate only by ``&`` and ``|``.
+
+        IS_IN filters come first, then EQ filters, then Boolean column filters. Within
+        each kind, filters are in the order they appear in the predicate tree
         (depth-first traversal).
 
         Args:
             col_name (str): The column name to search for.
 
         Returns:
-            list[Any]: All filter nodes found, in traversal order. Empty list if none found.
+            list[Any]: All filter nodes found. Empty list if none found.
 
         Example:
             ::
@@ -628,8 +643,8 @@ class PredicateAnalyzer:
         # Find all EQ filters
         eq_filters = self.find_all_nodes_by_predicate(is_matching_eq)
 
-        # Return IS_IN first, then EQ comparisons
-        return is_in_filters + eq_filters
+        # Return IS_IN first, then EQ comparisons, then Boolean columns
+        return is_in_filters + eq_filters + self._find_boolean_column_filters(col_name, self.parsed)
 
     def extract_temporal_bounds(self, node: Any) -> tuple[date | datetime | None, date | datetime | None]:
         """
@@ -684,6 +699,12 @@ class PredicateAnalyzer:
 
         if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.IS_IN:
             return set(node.inputs[1].value)
+
+        if isinstance(node, ColumnNode):
+            return {True}
+
+        if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.NOT and isinstance(node.inputs[0], ColumnNode):
+            return {False}
 
         return None
 
