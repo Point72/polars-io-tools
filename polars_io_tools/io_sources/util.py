@@ -583,14 +583,16 @@ def _limit_before_filter(io_source):
     """Read ``n_rows`` source rows before applying ``predicate`` when Polars passes both.
 
     Polars passes both for ``head(n).filter(p)`` and does not re-apply either, so ``n_rows`` counts rows before the
-    filter. Readers apply their row limit after the predicate, so this wrapper never passes them both.
+    filter. Readers apply their row limit after the predicate, so this wrapper never passes them both. It reads the
+    requested columns and the predicate's, so that the projection still reaches the reader.
     """
 
     @functools.wraps(io_source)
     def source(with_columns, predicate, n_rows, batch_size):
         if predicate is None or n_rows is None:
             return io_source(with_columns, predicate, n_rows, batch_size)
-        frames = (df.filter(predicate) for df in io_source(None, None, n_rows, batch_size))
+        read_columns = None if with_columns is None else list(dict.fromkeys([*with_columns, *predicate.meta.root_names()]))
+        frames = (df.filter(predicate) for df in io_source(read_columns, None, n_rows, batch_size))
         return frames if with_columns is None else (df.select(with_columns) for df in frames)
 
     return source

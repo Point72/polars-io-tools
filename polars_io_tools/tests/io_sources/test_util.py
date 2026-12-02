@@ -172,14 +172,22 @@ class TestRegisterIoSourceWithIsPure:
 
     @pytest.mark.parametrize("project", [False, True], ids=["no_projection", "projection"])
     def test_head_then_filter(self, project):
-        df = pl.DataFrame({"a": range(10), "b": range(10, 20)})
-        lf = register_io_source_with_is_pure(_tracking_source(PredicateTracker(df)), schema=df.schema)
+        """The reader reads n rows before the filter, and only the selected and filtered columns."""
+        df = pl.DataFrame({"a": range(10), "b": range(10, 20), "c": range(20, 30)})
+        read_columns = []
+
+        def source(with_columns, predicate, n_rows, batch_size):
+            read_columns.append(with_columns)
+            yield from _tracking_source(PredicateTracker(df))(with_columns, predicate, n_rows, batch_size)
+
+        lf = register_io_source_with_is_pure(source, schema=df.schema)
 
         def query(lf):
             lf = lf.head(5).filter(pl.col("a") > 2)
             return lf.select("b") if project else lf
 
         assert_matches_plain_polars(query(lf), query(df.lazy()), None, check_row_order=True)
+        assert [None if columns is None else set(columns) for columns in read_columns] == [{"a", "b"} if project else None]
 
     def test_kwargs_passthrough(self):
         """validate_schema reaches register_io_source and rejects a frame with another schema."""
