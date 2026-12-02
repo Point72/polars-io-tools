@@ -32,7 +32,7 @@ import polars as pl
 
 from .restrict_visitor import restrict_expr_to_columns
 from .set_visitor import convert_expr_to_valid_values
-from .util import register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, register_io_source_with_is_pure
 
 __all__ = ("pushdown_unpivot",)
 
@@ -47,6 +47,7 @@ def pushdown_unpivot(
     variable_name: str = "variable",
     value_name: str = "value",
     is_pure: bool = True,
+    description: str | None = None,
 ) -> pl.LazyFrame:
     """
     Like ``source.unpivot(index=index, on=on, ...)`` but pushdown-friendly.
@@ -58,6 +59,8 @@ def pushdown_unpivot(
         variable_name (str, default "variable"): Name of the variable column in the output.
         value_name (str, default "value"): Name of the value column in the output.
         is_pure (bool, default True): Whether the underlying source is pure (deterministic). Forwarded to ``register_io_source``.
+        description (str | None, default None): Optional free-form description of this source instance, shown by
+            ``explain()`` on polars 2 and attached to its OpenTelemetry span (``explain_detail``). Defaults to ``index`` and ``on``.
 
     Returns:
         pl.LazyFrame: A LazyFrame whose output is identical to the equivalent ``source.unpivot(...)`` call, but which the optimizer can
@@ -195,4 +198,5 @@ def pushdown_unpivot(
         source_generator,
         schema=lambda: _resolve()["declared_schema"],
         is_pure=is_pure,
+        explain_detail=_explain_detail_or_facts(description, index=index_cols, on=None if on is None else list(on)),
     )

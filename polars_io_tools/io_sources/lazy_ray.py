@@ -21,7 +21,7 @@ from .partitions import (
     discrete_partitions,
     retained_columns,
 )
-from .util import _lossy_python_key, optional_deps_error, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, _lossy_python_key, optional_deps_error, register_io_source_with_is_pure
 
 try:
     import cloudpickle
@@ -303,7 +303,9 @@ def _run_on_ray(
         if not any_yielded:
             yield pl.DataFrame(schema=_output_schema(full_schema, requested_cols))
 
-    return register_io_source_with_is_pure(source_generator, schema=lambda: original_lf.collect_schema(), explain_detail=description)
+    return register_io_source_with_is_pure(
+        source_generator, schema=lambda: original_lf.collect_schema(), explain_name="execute_on_ray", explain_detail=description
+    )
 
 
 # Shared preconditions / helpers
@@ -476,6 +478,7 @@ def execute_on_ray(
 
     if partitions is None:
         raise ValueError("Provide `partitions` (a partitioner or ReadPartition list), or the legacy `date_column`/`time_unit`.")
+    description = _explain_detail_or_facts(description, partition_on=getattr(partitions, "on", None), return_as=return_as)
 
     if isinstance(partitions, KeyPartitions):
         return _execute_on_ray_by(

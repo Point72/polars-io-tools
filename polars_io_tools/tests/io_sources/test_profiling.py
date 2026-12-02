@@ -8,7 +8,11 @@ import contextlib
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import KW_ONLY, dataclass
+from datetime import date, timedelta
+from pathlib import Path
+from unittest import mock
 
+import pandas as pd
 import polars as pl
 import pytest
 from opentelemetry import trace
@@ -16,14 +20,30 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from polars_io_tools._compat import POLARS_GE_2
+from polars_io_tools import (
+    cache_memory,
+    cache_parquet,
+    concat_named,
+    pushdown_pivot,
+    pushdown_unpivot,
+    scan_delta,
+    scan_synthetic_panel,
+    scan_synthetic_regression,
+)
+from polars_io_tools._compat import POLARS_GE_2, POLARS_PUSHES_ASOF_FILTERS
+from polars_io_tools.io_sources import lazy_ray
+from polars_io_tools.io_sources.join import filtered_join, filtered_join_asof
+from polars_io_tools.io_sources.lazy_narwhals_reader import scan_narwhals
+from polars_io_tools.io_sources.partitions import by_value
 from polars_io_tools.io_sources.profiling import (
     get_source_span_parent,
     profile_io_source_iterator,
     set_source_span_parent,
     wrap_io_source_with_profiling,
 )
-from polars_io_tools.io_sources.util import register_io_source_with_is_pure
+from polars_io_tools.io_sources.pushdown_combine import FilterSpec, pushdown_combine
+from polars_io_tools.io_sources.ts import ts_with_columns
+from polars_io_tools.io_sources.util import _location_fact, register_io_source_with_is_pure
 from polars_io_tools.tests.helpers.cases import as_params
 
 _EXPORTER = InMemorySpanExporter()
@@ -607,3 +627,169 @@ def test_explain_labels_forwarded_to_register_io_source_when_supported(monkeypat
 
     assert captured["explain_name"] == "tickstore.trades"
     assert captured["explain_detail"] == "collection=trades"
+
+
+# Sources built from these frames, and the label each registers.
+_LEFT = pl.LazyFrame({"date": [date(2024, 1, 1)], "id": [1], "v": [1]})
+_RIGHT = pl.LazyFrame({"date": [date(2024, 1, 1)], "k": [1], "w": [1]})
+
+
+def _execute_on_ray_without_a_cluster():
+    """``execute_on_ray`` requires a running Ray cluster when it is built, though its label does not."""
+    with mock.patch.object(lazy_ray, "_require_ray"):
+        return lazy_ray.execute_on_ray(_LEFT, by_value("id", [1]))
+
+
+@dataclass(frozen=True)
+class CompositeLabelCase:
+    """A source, built in an empty working directory, and the ``explain_name`` and ``explain_detail`` it registers."""
+
+    id: str
+    _: KW_ONLY
+    build: Callable[[], object]
+    explain_name: str
+    explain_detail: str
+    marks: tuple = ()
+
+
+COMPOSITE_LABELS = [
+    CompositeLabelCase(
+        "filtered_join",
+        build=lambda: filtered_join(_LEFT, _RIGHT, left_on="id", right_on="k"),
+        explain_name="filtered_join",
+        explain_detail="left_on=id; right_on=k; how=inner",
+    ),
+    CompositeLabelCase(
+        "filtered_join_with_description",
+        build=lambda: filtered_join(_LEFT, _RIGHT, on="date", description="trades and quotes"),
+        explain_name="filtered_join",
+        explain_detail="trades and quotes",
+    ),
+    CompositeLabelCase(
+        "filtered_join_asof",
+        build=lambda: filtered_join_asof(
+            _LEFT, _RIGHT, on="date", by_left="id", by_right="k", tolerance=timedelta(days=2, hours=3), log_explain=False
+        ),
+        explain_name="filtered_join_asof",
+        explain_detail="on=date; by_left=id; by_right=k; strategy=backward; tolerance=2d3h",
+        marks=pytest.mark.skipif(POLARS_PUSHES_ASOF_FILTERS, reason="filtered_join_asof is a plain join_asof"),
+    ),
+    CompositeLabelCase(
+        "ts_with_columns",
+        build=lambda: ts_with_columns(_LEFT, pl.col("v").cum_sum(), index_col="date", linked_cols=["id"], lookback=timedelta(days=3)),
+        explain_name="ts_with_columns",
+        explain_detail="index_col=date; linked_cols=id; lookback=3d",
+    ),
+    CompositeLabelCase(
+        "pushdown_combine",
+        build=lambda: pushdown_combine(
+            {"left": (_LEFT, {"date": FilterSpec(lookback=timedelta(days=5)), "id": FilterSpec()}), "right": (_RIGHT, {"date": FilterSpec()})},
+            lambda sources: sources["left"].join(sources["right"], on="date"),
+        ),
+        explain_name="pushdown_combine",
+        explain_detail="sources=left(date, id), right(date)",
+    ),
+    CompositeLabelCase(
+        "pushdown_pivot",
+        build=lambda: pushdown_pivot(_LEFT, "id", [1], index="date", values="v"),
+        explain_name="pushdown_pivot",
+        explain_detail="on=id; index=date; values=v",
+    ),
+    CompositeLabelCase(
+        "pushdown_unpivot",
+        build=lambda: pushdown_unpivot(_LEFT, index="date", on=["v"], description="v by date"),
+        explain_name="pushdown_unpivot",
+        explain_detail="v by date",
+    ),
+    CompositeLabelCase(
+        "concat_named",
+        build=lambda: concat_named({("p",): _LEFT, ("q",): _LEFT}, ["name"]),
+        explain_name="concat_named",
+        explain_detail="identifier_cols=name; frames=2",
+    ),
+    CompositeLabelCase(
+        "cache",
+        build=lambda: _LEFT.piot.cache(order_by="id", partition_cols=("date",)),
+        explain_name="cache",
+        explain_detail="order_by=id; partition_cols=date; cache_mode=cache",
+    ),
+    CompositeLabelCase(
+        "cache_parquet",
+        build=lambda: cache_parquet(_LEFT, "cache", "date"),
+        explain_name="cache_parquet",
+        explain_detail="cache_path=cache; date_column=date; time_unit=monthly; cache_mode=cache",
+    ),
+    CompositeLabelCase(
+        "cache_memory",
+        build=lambda: cache_memory(_LEFT, schema=_LEFT.collect_schema(), partition_cols="date"),
+        explain_name="cache_memory",
+        explain_detail="partition_cols=date",
+    ),
+    CompositeLabelCase(
+        "scan_delta",
+        build=lambda: (_LEFT.collect().write_delta("table"), scan_delta("table", version=0)),
+        explain_name="scan_delta",
+        explain_detail="source=table; version=0",
+    ),
+    CompositeLabelCase(
+        "scan_narwhals",
+        build=lambda: scan_narwhals(pd.DataFrame({"a": [1]}), fetch_size=10),
+        explain_name="scan_narwhals",
+        explain_detail="backend=pandas",
+    ),
+    CompositeLabelCase(
+        "scan_synthetic_regression",
+        build=lambda: scan_synthetic_regression(n_samples=10, n_features=2, seed=1),
+        explain_name="scan_synthetic_regression",
+        explain_detail="n_samples=10; n_features=2; n_responses=1; seed=1",
+    ),
+    CompositeLabelCase(
+        "scan_synthetic_panel",
+        build=lambda: scan_synthetic_panel(start_date=date(2024, 1, 1), end_date=date(2024, 1, 31), n_features=2),
+        explain_name="scan_synthetic_panel",
+        explain_detail="start_date=2024-01-01; end_date=2024-01-31; freq=1D; n_symbols=1",
+    ),
+    CompositeLabelCase(
+        "execute_on_ray",
+        build=lambda: _execute_on_ray_without_a_cluster(),
+        explain_name="execute_on_ray",
+        explain_detail="partition_on=id; return_as=arrow",
+    ),
+]
+
+
+@pytest.mark.parametrize("case", as_params(COMPOSITE_LABELS))
+def test_composite_sources_register_their_name_and_static_facts(monkeypatch, tmp_path, case: CompositeLabelCase):
+    # Polars 2 prints these labels in explain(); without a description, the detail tells instances of one source apart.
+    from polars_io_tools.io_sources import util
+
+    monkeypatch.chdir(tmp_path)
+    captured = {}
+
+    def fake_register(io_source, *, schema, explain_name=None, explain_detail=None, **kwargs):
+        captured.update(explain_name=explain_name, explain_detail=explain_detail)
+        return pl.LazyFrame()
+
+    monkeypatch.setattr("polars.io.plugins.register_io_source", fake_register)
+    util._register_io_source_supports_explain_labels.cache_clear()
+    try:
+        case.build()
+    finally:
+        util._register_io_source_supports_explain_labels.cache_clear()
+
+    assert captured == {"explain_name": case.explain_name, "explain_detail": case.explain_detail}
+
+
+@pytest.mark.parametrize(
+    ("location", "fact"),
+    [
+        ("s3://bucket/cache", "s3://bucket/cache"),
+        ("abfss://user:secret@container.dfs.core.windows.net/table", "abfss://container.dfs.core.windows.net/table"),
+        ("https://account.blob.core.windows.net/c/table?sv=2024&sig=secret", "https://account.blob.core.windows.net/c/table"),
+        (Path("relative/cache"), "relative/cache"),
+        (object(), None),
+    ],
+    ids=["s3", "user_and_password", "sas_token", "path", "not_a_location"],
+)
+def test_location_fact_leaves_out_credentials(location, fact):
+    assert _location_fact(location) == fact

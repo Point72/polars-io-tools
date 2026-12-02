@@ -56,7 +56,7 @@ from .range_visitor import (
 )
 from .restrict_visitor import restrict_expr_to_columns
 from .set_visitor import convert_expr_to_valid_values
-from .util import _is_in_collection, _membership_supported, collect_lf_in_io_source, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, _is_in_collection, _membership_supported, collect_lf_in_io_source, register_io_source_with_is_pure
 
 __all__ = ("FilterSpec", "IntervalFilterSpec", "pushdown_combine")
 
@@ -878,6 +878,7 @@ def pushdown_combine(
     combine_kwargs: dict[str, Any] | None = None,
     sources_as_kwargs: bool = False,
     log_explain: bool = False,
+    description: str | None = None,
 ) -> pl.LazyFrame:
     """
     Create a LazyFrame from multiple sources with coordinated filter pushdown.
@@ -926,6 +927,10 @@ def pushdown_combine(
                     return prices.join(rates, on="date")
 
         log_explain (bool, default False): If True, logs the query plans for debugging purposes.
+
+        description (str | None, default None): Optional free-form description of this source instance, shown by
+            ``explain()`` on polars 2 and attached to its OpenTelemetry span (``explain_detail``). Defaults to the
+            columns each source has a FilterSpec for.
 
     Returns:
         pl.LazyFrame: A LazyFrame that, when filtered and collected, will:
@@ -1064,6 +1069,28 @@ def pushdown_combine(
             # Pushes the overlap start<=hi AND end>=lo to the source; only covering windows survive.
             result = lf.filter(pl.col("date").is_between(start, end)).collect()
     """
+    return _pushdown_combine(
+        sources,
+        combine,
+        combine_kwargs=combine_kwargs,
+        sources_as_kwargs=sources_as_kwargs,
+        log_explain=log_explain,
+        description=description,
+        explain_name="pushdown_combine",
+    )
+
+
+def _pushdown_combine(
+    sources: dict[str, tuple[pl.LazyFrame, dict[str, FilterSpec | IntervalFilterSpec]]],
+    combine: Callable[..., pl.LazyFrame],
+    *,
+    combine_kwargs: dict[str, Any] | None = None,
+    sources_as_kwargs: bool = False,
+    log_explain: bool = False,
+    description: str | None = None,
+    explain_name: str,
+) -> pl.LazyFrame:
+    """``pushdown_combine``, registered as ``explain_name``, so that sources built on it show their own name."""
     # Compute output schema for the IO source.
     # Wrap in a lambda so that the schema (and the per-source `lf.collect_schema()`
     # calls it requires) is only resolved when Polars actually needs it (i.e. at
@@ -1330,4 +1357,6 @@ def pushdown_combine(
             err_msg = f"Failed during collection in pushdown_combine.\nPolars plan:\n{result_lf.explain()}\nError: {e.__class__.__name__}: {e}"
             raise RuntimeError(err_msg) from e
 
-    return register_io_source_with_is_pure(source_generator, schema=output_schema)
+    spec_columns = [f"{name}({', '.join(specs)})" for name, (_, specs) in sources.items()]
+    detail = _explain_detail_or_facts(description, sources=spec_columns)
+    return register_io_source_with_is_pure(source_generator, schema=output_schema, explain_name=explain_name, explain_detail=detail)

@@ -8,7 +8,7 @@ import polars as pl
 
 from polars_io_tools.io_sources.restrict_visitor import restrict_expr_to_columns
 
-from .util import collect_lf_in_io_source, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, collect_lf_in_io_source, register_io_source_with_is_pure
 
 __all__ = ("concat_named",)
 
@@ -221,4 +221,5 @@ def concat_named(
             err_msg += f"\n\nWhile running the above, received error: {e.__class__.__name__}:{e}"
             raise RuntimeError(err_msg) from e
 
-    return register_io_source_with_is_pure(source_gen, schema=schema, explain_detail=description)
+    detail = _explain_detail_or_facts(description, identifier_cols=col_names, frames=len(lf_dict))
+    return register_io_source_with_is_pure(source_gen, schema=schema, explain_detail=detail)

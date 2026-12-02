@@ -39,7 +39,15 @@ from .._compat import (
 from .dnf_visitor import ColumnConstraintAnalyzer, DNFClause, convert_expr_to_dnf
 from .range_visitor import _convert_atomic_interval_to_polars_expr, convert_expr_to_datetime_range
 from .restrict_visitor import restrict_expr_to_columns
-from .util import _is_in_collection, _storage_options_for, collect_lf_in_io_source, partition_exclusion_predicate, register_io_source_with_is_pure
+from .util import (
+    _explain_detail_or_facts,
+    _is_in_collection,
+    _location_fact,
+    _storage_options_for,
+    collect_lf_in_io_source,
+    partition_exclusion_predicate,
+    register_io_source_with_is_pure,
+)
 
 
 @dataclass(frozen=True)
@@ -2386,4 +2394,7 @@ def cache_parquet(
 
         yield from _collect_cache_scan(make_scan, schema, with_columns, batch_size, time_unit_dir, retry=not (no_write and upstream_lf is not None))
 
-    return register_io_source_with_is_pure(io_source=source_generator, schema=schema, validate_schema=False, explain_detail=description)
+    detail = _explain_detail_or_facts(
+        description, cache_path=_location_fact(cache_path), date_column=date_column, time_unit=time_unit, cache_mode=cache_mode
+    )
+    return register_io_source_with_is_pure(io_source=source_generator, schema=schema, validate_schema=False, explain_detail=detail)

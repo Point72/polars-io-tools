@@ -57,6 +57,7 @@ from .._compat import POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
 from .restrict_visitor import restrict_expr_to_columns
 from .util import (
     PartitionKey,
+    _explain_detail_or_facts,
     _lossy_python_key,
     collect_lf_in_io_source,
     partition_exclusion_predicate,
@@ -409,4 +410,5 @@ def cache_memory(
     # register_io_source_with_is_pure (unlike the plain register_io_source, which raises ComputeError
     # for a callable schema) accepts a zero-arg callable schema and resolves it lazily. We hand it the
     # memoizing ``get_schema`` so Polars and the buffer reconciliation agree on one resolved schema.
-    return register_io_source_with_is_pure(io_source=source_generator, schema=get_schema, explain_detail=description)
+    detail = _explain_detail_or_facts(description, partition_cols=partition_cols)
+    return register_io_source_with_is_pure(io_source=source_generator, schema=get_schema, explain_detail=detail)

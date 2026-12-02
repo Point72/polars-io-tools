@@ -6,6 +6,7 @@ from typing import Literal
 import polars as pl
 from packaging import version
 
+from .._compat import POLARS_PUSHES_ASOF_FILTERS
 from .base import get_parsed_expr
 from .range_visitor import (
     _convert_interval_to_polars_expr,
@@ -17,7 +18,7 @@ from .range_visitor import (
     convert_expr_to_datetime_range,
 )
 from .restrict_visitor import restrict_expr_to_columns
-from .util import collect_lf_in_io_source, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, collect_lf_in_io_source, register_io_source_with_is_pure
 
 __all__ = ("filtered_join", "filtered_join_asof", "join_between")
 
@@ -60,6 +61,11 @@ def _normalize_join_columns(
     if len(left_list) != len(right_list):
         raise ValueError("left_on and right_on must be the same length")
     return left_list, right_list
+
+
+def _key_facts(name: str, left: list[str] | None, right: list[str] | None, left_name: str, right_name: str) -> dict:
+    """Join keys as ``explain_detail`` facts: one fact when both sides name the same columns, else one per side."""
+    return {name: left} if left == right else {left_name: left, right_name: right}
 
 
 def _rename_columns_in_filters(
@@ -266,7 +272,8 @@ def filtered_join(
             err_msg += f"\n\nError: {e.__class__.__name__}:{e}"
             raise RuntimeError(err_msg) from e
 
-    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=description)
+    detail = _explain_detail_or_facts(description, **_key_facts("on", left_on, right_on, "left_on", "right_on"), how=how)
+    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=detail)
 
 
 def filtered_join_asof(
@@ -292,6 +299,9 @@ def filtered_join_asof(
     that push filters down to the source data before performing the join. This can dramatically
     improve performance when working with large time-series datasets by reducing the amount
     of data that needs to be loaded and processed.
+
+    On Polars 2.1 and later, Polars applies all of these optimizations itself, so this function returns
+    ``lf1.join_asof(lf2, ...)`` and ``description`` is not used.
 
     The optimization works through multiple layers:
         1. **Standard Filter Pushdown**: Filters applicable to left-side columns are pushed down
@@ -354,8 +364,8 @@ def filtered_join_asof(
           the predicates, so very complex filter expressions may not be fully optimized
 
     Warnings:
-        - Currently only timedelta tolerance is supported; string and numeric tolerances
-          are not yet implemented
+        - Before Polars 2.1, only a timedelta tolerance widens the pushed filters; string and
+          numeric tolerances push no temporal filter to the right side
         - Complex nested filter expressions may not be fully analyzed for pushdown
         - The optimization requires additional memory to materialize intermediate results
           for filter analysis
@@ -372,11 +382,6 @@ def filtered_join_asof(
         log.debug(f"filtered_join_asof: Left LazyFrame plan:\n{lf1.explain()!s}")
         log.debug(f"filtered_join_asof: Right LazyFrame plan:\n{lf2.explain()!s}")
 
-    l1_schema = lf1.collect_schema()
-    l2_schema = lf2.collect_schema()
-
-    # To get the schema, we match polars behavior by performing the join
-    # on empty lazyframes with the same schemas and collecting the resulting schema
     kwargs = dict(
         by_left=by_left,
         by_right=by_right,
@@ -386,6 +391,15 @@ def filtered_join_asof(
         right_on=(right_on if len(right_on) > 1 else right_on[0]),
         **join_kwargs,
     )
+    if POLARS_PUSHES_ASOF_FILTERS:
+        # Polars pushes the same filters to both frames, and its plan shows both of them.
+        return lf1.join_asof(lf2, **kwargs)  # type: ignore[arg-type]
+
+    l1_schema = lf1.collect_schema()
+    l2_schema = lf2.collect_schema()
+
+    # To get the schema, we match polars behavior by performing the join
+    # on empty lazyframes with the same schemas and collecting the resulting schema
     schema = (
         pl.LazyFrame({}, schema=l1_schema)
         .join_asof(
@@ -533,7 +547,14 @@ def filtered_join_asof(
             err_msg += f"\n\nError: {e.__class__.__name__}:{e}"
             raise RuntimeError(err_msg) from e
 
-    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=description)
+    detail = _explain_detail_or_facts(
+        description,
+        **_key_facts("on", left_on, right_on, "left_on", "right_on"),
+        **_key_facts("by", by_left, by_right, "by_left", "by_right"),
+        strategy=strategy,
+        tolerance=tolerance,
+    )
+    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=detail)
 
 
 def join_between(

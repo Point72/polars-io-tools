@@ -188,14 +188,15 @@ lf.piot.filtered_join_asof(lf2, *, left_on=None, right_on=None, on=None, by=None
 ```
 
 Asof join with the same right-side filter pushdown as `filtered_join`, expanding the
-pushed temporal range to respect `tolerance` and `strategy`. Only `timedelta` tolerances
-are currently supported.
+pushed temporal range to respect `tolerance` and `strategy`. Before Polars 2.1 only
+`timedelta` tolerances widen the pushed range. On Polars 2.1 and later, Polars does this
+pushdown itself, so this returns a plain `join_asof`.
 
 ### `ts_with_columns`
 
 ```python
 lf.piot.ts_with_columns(*exprs, index_col=None, linked_cols=None, lookback=None,
-                        lookahead=None, log_explain=False)
+                        lookahead=None, log_explain=False, description=None)
 ```
 
 Apply window, cumulative, or forward-fill expressions while preserving time-based filter
@@ -399,7 +400,7 @@ Top-level form of `lf.piot.sink_clickhouse`; see the namespace entry above.
 
 ```python
 pushdown_combine(sources, combine, *, combine_kwargs=None, sources_as_kwargs=False,
-             log_explain=False) -> pl.LazyFrame
+             log_explain=False, description=None) -> pl.LazyFrame
 ```
 
 Build a LazyFrame from named sources, each paired with a `dict[str, FilterSpec]`, plus a
@@ -463,7 +464,7 @@ left row (non-overlapping intervals).
 ```python
 pushdown_pivot(source, on, on_columns, *, index, values, aggregate_function=None,
                maintain_order=False, separator="_", column_naming="auto",
-               is_pure=True, dense_on=False) -> pl.LazyFrame
+               is_pure=True, dense_on=False, description=None) -> pl.LazyFrame
 ```
 
 Pushdown-friendly `LazyFrame.pivot`. The output is identical to
@@ -478,7 +479,7 @@ sparse data. `aggregate_function` is not yet supported.
 
 ```python
 pushdown_unpivot(source, *, index, on=None, variable_name="variable",
-                 value_name="value", is_pure=True) -> pl.LazyFrame
+                 value_name="value", is_pure=True, description=None) -> pl.LazyFrame
 ```
 
 Pushdown-friendly `LazyFrame.unpivot`. The output is identical to

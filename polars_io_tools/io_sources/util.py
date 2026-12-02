@@ -8,6 +8,7 @@ import os
 import socket
 from collections.abc import Hashable, Iterator, Sequence
 from datetime import date, datetime, timedelta
+from enum import Enum
 from graphlib import TopologicalSorter
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlparse
@@ -552,18 +553,60 @@ def _register_io_source_supports_explain_labels() -> bool:
     return {"explain_name", "explain_detail"} <= inspect.signature(register_io_source).parameters.keys()
 
 
+def _format_fact(value: Any) -> str:
+    if isinstance(value, timedelta):
+        if value < timedelta(0):
+            return f"-{_format_fact(-value)}"
+        seconds, microseconds = divmod(value // timedelta(microseconds=1), 1_000_000)
+        minutes, seconds = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        days, hours = divmod(hours, 24)
+        parts = zip((days, hours, minutes, seconds, microseconds), ("d", "h", "m", "s", "us"))
+        return "".join(f"{amount}{unit}" for amount, unit in parts if amount) or "0s"
+    if isinstance(value, list | tuple):
+        return ", ".join(_format_fact(item) for item in value)
+    if isinstance(value, Enum):
+        return value.value if isinstance(value.value, str) else value.name.lower()
+    return str(value)
+
+
+def _location_fact(location: Any) -> str | None:
+    """A path or URI as an ``explain_detail`` fact, without a user, password or query string, which can hold credentials
+    (e.g. an Azure SAS token). None for anything else, such as an open table object."""
+    if not isinstance(location, str | os.PathLike):
+        return None
+    parsed = urlparse(os.fspath(location))
+    if not parsed.scheme or not parsed.netloc:
+        return os.fspath(location)
+    return parsed._replace(netloc=parsed.netloc.rpartition("@")[2], query="", fragment="").geturl()
+
+
+def _explain_detail_or_facts(description: str | None, **facts: Any) -> str | None:
+    """``description`` if given, else the static facts about a source, e.g. ``on=id, date; how=inner``.
+
+    It is the ``explain_detail`` of a source that combines other frames, so that ``explain()`` and the OpenTelemetry span
+    tell its instances apart. Facts that are None or empty are left out.
+    """
+    if description is not None:
+        return description
+    shown = [f"{key}={_format_fact(value)}" for key, value in facts.items() if value is not None and value != [] and value != ()]
+    return "; ".join(shown) or None
+
+
 def _limit_before_filter(io_source):
     """Read ``n_rows`` source rows before applying ``predicate`` when Polars passes both.
 
     Polars passes both for ``head(n).filter(p)`` and does not re-apply either, so ``n_rows`` counts rows before the
-    filter. Readers apply their row limit after the predicate, so this wrapper never passes them both.
+    filter. Readers apply their row limit after the predicate, so this wrapper never passes them both. It reads the
+    requested columns and the predicate's, so that the projection still reaches the reader.
     """
 
     @functools.wraps(io_source)
     def source(with_columns, predicate, n_rows, batch_size):
         if predicate is None or n_rows is None:
             return io_source(with_columns, predicate, n_rows, batch_size)
-        frames = (df.filter(predicate) for df in io_source(None, None, n_rows, batch_size))
+        read_columns = None if with_columns is None else list(dict.fromkeys([*with_columns, *predicate.meta.root_names()]))
+        frames = (df.filter(predicate) for df in io_source(read_columns, None, n_rows, batch_size))
         return frames if with_columns is None else (df.select(with_columns) for df in frames)
 
     return source

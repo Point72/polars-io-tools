@@ -24,6 +24,11 @@ POLARS_DECODES_FILE_URIS = version.parse(pl.__version__) >= version.parse("1.42.
 # Earlier streaming engines can deadlock when nested caches share a small worker pool.
 POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN = version.parse(pl.__version__) >= version.parse("1.43.2")
 
+# Polars 2.1.0 pushes a filter on the on column of a join_asof to the right frame, widened by the tolerance and strategy,
+# which is what filtered_join_asof does. It also widens string and integer tolerances, and pushes a one-sided bound when
+# there is no tolerance.
+POLARS_PUSHES_ASOF_FILTERS = version.parse(pl.__version__) >= version.parse("2.1.0")
+
 # NOTE, polars 1.42.x: 1.42.0 and 1.42.1 panic ("scalar ordering for mixed dtypes Datetime and Date") on a filter that
 # compares one column with dates and, in an is_between, with datetimes, or the reverse. pushdown_combine can build such
 # a filter by adding its own bounds to the query's, so on these versions it pushes nothing for such a column. Earlier

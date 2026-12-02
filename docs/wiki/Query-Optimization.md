@@ -37,7 +37,8 @@ remote source and the left frame is comparatively small.
 
 `filtered_join_asof` is the asof (ordered/temporal) counterpart of `filtered_join`: it
 applies the same right-side filter pushdown, expanding the pushed range to respect the
-asof tolerance so the nearest match is still found.
+asof tolerance so the nearest match is still found. On Polars 2.1 and later, plain
+`join_asof` does the same pushdown, and `filtered_join_asof` returns it.
 
 ```python
 quotes = pl.LazyFrame({"t": [1, 2, 3], "bid": [10, 11, 12]})
