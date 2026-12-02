@@ -19,10 +19,24 @@ import polars as pl
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 
-from polars_io_tools.io_sources.base import BinaryExprNode, FunctionNode, get_parsed_expr
+from polars_io_tools.io_sources.base import BinaryExprNode, ColumnNode, FunctionNode, get_parsed_expr
 from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
 
 __all__ = ("PredicateAnalyzer", "PredicateTracker", "io_source_assert")
+
+# ``&`` and ``|`` reject integer operands in a filter. ``LOGICAL_AND``/``LOGICAL_OR`` (from ``all_horizontal`` and
+# ``any_horizontal``) are left out because they accept them.
+_BOOLEAN_OPS = (OperatorType.AND, OperatorType.OR)
+
+
+def _is_negated_column(node: Any) -> bool:
+    """Whether ``node`` is ``col.not()`` on a bare column."""
+    return (
+        isinstance(node, FunctionNode)
+        and node.function_type == BooleanFunctionType.NOT
+        and len(node.inputs) == 1
+        and isinstance(node.inputs[0], ColumnNode)
+    )
 
 
 def _materialize_columns(
@@ -580,9 +594,27 @@ class PredicateAnalyzer:
 
         return is_matching_eq, is_matching_is_in
 
+    def _find_boolean_column_filters(self, col_name: str) -> list[Any]:
+        """Find bare ``col`` and ``col.not()`` terms on the column that reach the root only through ``&`` and ``|``.
+
+        In those positions the column is Boolean, so the terms mean ``col == True`` and ``col == False``. Polars 2.1
+        and later pushes those comparisons to sources in this simplified form.
+        """
+        results: list[Any] = []
+
+        def walk(node: Any) -> None:
+            if isinstance(node, BinaryExprNode) and node.op in _BOOLEAN_OPS:
+                walk(node.left)
+                walk(node.right)
+            elif (isinstance(node, ColumnNode) and node.name == col_name) or (_is_negated_column(node) and node.inputs[0].name == col_name):
+                results.append(node)
+
+        walk(self.parsed)
+        return results
+
     def find_discrete_filter(self, col_name: str) -> Any | None:
         """
-        Find a discrete filter (EQ or IS_IN) on the given column.
+        Find a discrete filter (EQ, IS_IN or a Boolean column) on the given column.
 
         Returns only the first matching filter. Use `find_discrete_filters` to get all.
 
@@ -600,16 +632,20 @@ class PredicateAnalyzer:
 
     def find_discrete_filters(self, col_name: str) -> list[Any]:
         """
-        Find all discrete filters (EQ or IS_IN) on the given column.
+        Find all discrete filters (EQ, IS_IN or a Boolean column) on the given column.
 
-        Filters are returned in the order they appear in the predicate tree
+        A Boolean column filter is a bare ``col`` (``col == True``) or ``col.not()``
+        (``col == False``) combined with the rest of the predicate only by ``&`` and ``|``.
+
+        IS_IN filters come first, then EQ filters, then Boolean column filters. Within
+        each kind, filters are in the order they appear in the predicate tree
         (depth-first traversal).
 
         Args:
             col_name (str): The column name to search for.
 
         Returns:
-            list[Any]: All filter nodes found, in traversal order. Empty list if none found.
+            list[Any]: All filter nodes found. Empty list if none found.
 
         Example:
             ::
@@ -628,8 +664,8 @@ class PredicateAnalyzer:
         # Find all EQ filters
         eq_filters = self.find_all_nodes_by_predicate(is_matching_eq)
 
-        # Return IS_IN first, then EQ comparisons
-        return is_in_filters + eq_filters
+        # Return IS_IN first, then EQ comparisons, then Boolean columns
+        return is_in_filters + eq_filters + self._find_boolean_column_filters(col_name)
 
     def extract_temporal_bounds(self, node: Any) -> tuple[date | datetime | None, date | datetime | None]:
         """
@@ -684,6 +720,12 @@ class PredicateAnalyzer:
 
         if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.IS_IN:
             return set(node.inputs[1].value)
+
+        if isinstance(node, ColumnNode):
+            return {True}
+
+        if _is_negated_column(node):
+            return {False}
 
         return None
 

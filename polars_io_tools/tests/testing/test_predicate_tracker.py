@@ -120,7 +120,59 @@ ANALYZER = [
         predicate=(pl.col("a") > 1) & (pl.col("b") < 6),
         min_binary_nodes=3,
     ),
+    # Polars >= 2.1 pushes ``flag == True`` as ``flag`` and ``flag == False`` as ``flag.not()``
+    AnalyzerCase(
+        "find_discrete_filter_eq_true",
+        frame=pl.DataFrame({"flag": [True, False, None, True], "val": [1, 2, 3, 4]}),
+        predicate=pl.col("flag") == True,
+        value_sets={"flag": [{True}], "val": []},
+        min_binary_nodes=0,
+    ),
+    AnalyzerCase(
+        "find_discrete_filter_eq_false",
+        frame=pl.DataFrame({"flag": [True, False, None, True], "val": [1, 2, 3, 4]}),
+        predicate=pl.col("flag") == False,
+        value_sets={"flag": [{False}], "val": []},
+        min_binary_nodes=0,
+    ),
+    AnalyzerCase(
+        "find_discrete_filter_eq_true_and_more",
+        frame=pl.DataFrame({"flag": [True, False, None, True], "val": [1, 2, 3, 4]}),
+        predicate=(pl.col("flag") == True) & (pl.col("val") > 1),
+        value_sets={"flag": [{True}]},
+    ),
+    # ``any_horizontal`` accepts integers, so a bare column under it is not ``== True``
+    AnalyzerCase(
+        "any_horizontal_on_integers",
+        frame=pl.DataFrame({"x": [2, 0, 2, 0], "y": [1, 1, 0, 0]}),
+        predicate=pl.any_horizontal("x", "y"),
+        value_sets={"x": [], "y": []},
+        min_binary_nodes=0,
+    ),
 ]
+
+
+@pytest.mark.parametrize(
+    "predicate, value_sets",
+    [
+        (pl.col("flag"), [{True}]),
+        (~pl.col("flag"), [{False}]),
+        (pl.col("flag") & (pl.col("val") > 1), [{True}]),
+        ((pl.col("val") > 1) | ~pl.col("flag"), [{False}]),
+        (pl.col("flag") | ~pl.col("flag"), [{True}, {False}]),
+        # not joined to the root by ``&``/``|`` only, so not a filter on ``flag``
+        (~(pl.col("flag") | (pl.col("val") > 1)), []),
+        (pl.col("flag").is_not_null(), []),
+        (pl.any_horizontal("flag", "other"), []),
+        (~pl.col("other"), []),
+    ],
+)
+def test_analyzer_boolean_column(predicate: pl.Expr, value_sets: list[set]):
+    """A bare Boolean column is ``col == True`` and its negation ``col == False``."""
+    analyzer = PredicateAnalyzer(predicate)
+    filters = analyzer.find_discrete_filters("flag")
+    assert sorted(map(sorted, (analyzer.extract_discrete_values(f) for f in filters))) == sorted(map(sorted, value_sets))
+    assert analyzer.has_filter_on_column("flag") == bool(value_sets)
 
 
 def _sorted_bounds(bounds):
