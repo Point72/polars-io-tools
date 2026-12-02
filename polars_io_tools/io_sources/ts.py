@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import polars as pl
 
-from .pushdown_combine import FilterSpec, pushdown_combine
+from .pushdown_combine import FilterSpec, _pushdown_combine
 from .util import _explain_detail_or_facts
 
 __all__ = ("ts_with_columns",)
@@ -144,10 +144,10 @@ def ts_with_columns(
                 lf = lf.with_columns(expressions)
         return lf
 
-    return pushdown_combine(
+    return _pushdown_combine(
         sources={"main": (self, filter_specs)},
         combine=combine,
         log_explain=log_explain,
         description=_explain_detail_or_facts(description, index_col=index_col, linked_cols=linked_cols, lookback=lookback, lookahead=lookahead),
-        _explain_name="ts_with_columns",
+        explain_name="ts_with_columns",
     )

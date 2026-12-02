@@ -5,7 +5,7 @@ from typing import Any
 
 import polars as pl
 
-from .util import optional_deps_error, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, optional_deps_error, register_io_source_with_is_pure
 
 try:
     import numpy as np
@@ -317,7 +317,7 @@ def scan_synthetic_regression(
         chunk_sizes=chunk_sizes,
         n_workers=n_workers,
         explain_name="scan_synthetic_regression",
-        explain_detail=description,
+        explain_detail=_explain_detail_or_facts(description, n_samples=n_samples, n_features=n_features, n_responses=n_responses, seed=seed),
     )
 
 
@@ -506,5 +506,5 @@ def scan_synthetic_panel(
         chunk_sizes=chunk_sizes,
         n_workers=n_workers,
         explain_name="scan_synthetic_panel",
-        explain_detail=description,
+        explain_detail=_explain_detail_or_facts(description, start_date=start_date, end_date=end_date, freq=freq, n_symbols=n_symbols, seed=seed),
     )

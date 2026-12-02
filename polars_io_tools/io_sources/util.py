@@ -8,6 +8,7 @@ import os
 import socket
 from collections.abc import Hashable, Iterator, Sequence
 from datetime import date, datetime, timedelta
+from enum import Enum
 from graphlib import TopologicalSorter
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlparse
@@ -564,7 +565,20 @@ def _format_fact(value: Any) -> str:
         return "".join(f"{amount}{unit}" for amount, unit in parts if amount) or "0s"
     if isinstance(value, list | tuple):
         return ", ".join(_format_fact(item) for item in value)
+    if isinstance(value, Enum):
+        return value.value if isinstance(value.value, str) else value.name.lower()
     return str(value)
+
+
+def _location_fact(location: Any) -> str | None:
+    """A path or URI as an ``explain_detail`` fact, without a user, password or query string, which can hold credentials
+    (e.g. an Azure SAS token). None for anything else, such as an open table object."""
+    if not isinstance(location, str | os.PathLike):
+        return None
+    parsed = urlparse(os.fspath(location))
+    if not parsed.scheme or not parsed.netloc:
+        return os.fspath(location)
+    return parsed._replace(netloc=parsed.netloc.rpartition("@")[2], query="", fragment="").geturl()
 
 
 def _explain_detail_or_facts(description: str | None, **facts: Any) -> str | None:

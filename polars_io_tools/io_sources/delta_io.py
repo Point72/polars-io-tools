@@ -15,6 +15,8 @@ from .dnf_visitor import convert_expr_to_dnf
 from .enum import DataType
 from .translated_source import mapping_to_metadata, metadata_to_mapping, translate_polars_predicate
 from .util import (
+    _explain_detail_or_facts,
+    _location_fact,
     _storage_options_for,
     collect_lf_in_io_source,
     extract_description_block,
@@ -800,4 +802,5 @@ def scan_delta(
         for batch in collect_lf_in_io_source(lf, batch_size):
             yield batch.rechunk() if POLARS_GE_2 and rechunk else batch
 
-    return register_io_source_with_is_pure(source_generator, schema=exposed_schema, explain_detail=description)
+    detail = _explain_detail_or_facts(description, source=_location_fact(source), version=version)
+    return register_io_source_with_is_pure(source_generator, schema=exposed_schema, explain_detail=detail)

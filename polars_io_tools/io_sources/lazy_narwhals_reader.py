@@ -20,7 +20,7 @@ from .base import (
     is_value_order_preserving_cast,
 )
 from .enum import BooleanFunctionType, OperatorType
-from .util import collect_lf_in_io_source, optional_deps_error, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, collect_lf_in_io_source, optional_deps_error, register_io_source_with_is_pure
 
 try:
     import narwhals as nw
@@ -416,7 +416,8 @@ def scan_narwhals(obj: Any, fetch_size: int, description: str | None = None) -> 
         else:
             yield from pl_df.iter_slices(n_rows=bs)
 
-    return register_io_source_with_is_pure(io_source=source_generator, schema=schema, explain_detail=description)
+    detail = _explain_detail_or_facts(description, backend=nw_frame.implementation)
+    return register_io_source_with_is_pure(io_source=source_generator, schema=schema, explain_detail=detail)
 
 
 # from_narwhals takes either a NW lazyframe or a NW dataframe

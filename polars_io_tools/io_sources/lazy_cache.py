@@ -12,6 +12,7 @@ from .util import (
     PartitionKey as _PartitionKey,
     _exclude_row_predicate,
     _exclusion_from_frame,
+    _explain_detail_or_facts,
     _lossy_python_key,
     _repeated_grouping as _shared_repeated_grouping,
     partition_exclusion_predicate,
@@ -444,4 +445,5 @@ def cache(
         else:
             yield from df.iter_slices(n_rows=batch_size)
 
-    return register_io_source_with_is_pure(source_generator, schema=schema, validate_schema=True, explain_detail=description)
+    detail = _explain_detail_or_facts(description, order_by=order_by, partition_cols=partition_cols, cache_mode=cache_mode)
+    return register_io_source_with_is_pure(source_generator, schema=schema, validate_schema=True, explain_detail=detail)
