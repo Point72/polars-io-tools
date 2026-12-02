@@ -18,7 +18,7 @@ from .range_visitor import (
     convert_expr_to_datetime_range,
 )
 from .restrict_visitor import restrict_expr_to_columns
-from .util import collect_lf_in_io_source, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, collect_lf_in_io_source, register_io_source_with_is_pure
 
 __all__ = ("filtered_join", "filtered_join_asof", "join_between")
 
@@ -61,6 +61,11 @@ def _normalize_join_columns(
     if len(left_list) != len(right_list):
         raise ValueError("left_on and right_on must be the same length")
     return left_list, right_list
+
+
+def _key_facts(name: str, left: list[str] | None, right: list[str] | None, left_name: str, right_name: str) -> dict:
+    """Join keys as ``explain_detail`` facts: one fact when both sides name the same columns, else one per side."""
+    return {name: left} if left == right else {left_name: left, right_name: right}
 
 
 def _rename_columns_in_filters(
@@ -267,7 +272,8 @@ def filtered_join(
             err_msg += f"\n\nError: {e.__class__.__name__}:{e}"
             raise RuntimeError(err_msg) from e
 
-    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=description)
+    detail = _explain_detail_or_facts(description, **_key_facts("on", left_on, right_on, "left_on", "right_on"), how=how)
+    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=detail)
 
 
 def filtered_join_asof(
@@ -541,7 +547,14 @@ def filtered_join_asof(
             err_msg += f"\n\nError: {e.__class__.__name__}:{e}"
             raise RuntimeError(err_msg) from e
 
-    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=description)
+    detail = _explain_detail_or_facts(
+        description,
+        **_key_facts("on", left_on, right_on, "left_on", "right_on"),
+        **_key_facts("by", by_left, by_right, "by_left", "by_right"),
+        strategy=strategy,
+        tolerance=tolerance,
+    )
+    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=detail)
 
 
 def join_between(

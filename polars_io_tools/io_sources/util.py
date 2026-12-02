@@ -552,6 +552,33 @@ def _register_io_source_supports_explain_labels() -> bool:
     return {"explain_name", "explain_detail"} <= inspect.signature(register_io_source).parameters.keys()
 
 
+def _format_fact(value: Any) -> str:
+    if isinstance(value, timedelta):
+        if value < timedelta(0):
+            return f"-{_format_fact(-value)}"
+        seconds, microseconds = divmod(value // timedelta(microseconds=1), 1_000_000)
+        minutes, seconds = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        days, hours = divmod(hours, 24)
+        parts = zip((days, hours, minutes, seconds, microseconds), ("d", "h", "m", "s", "us"))
+        return "".join(f"{amount}{unit}" for amount, unit in parts if amount) or "0s"
+    if isinstance(value, list | tuple):
+        return ", ".join(_format_fact(item) for item in value)
+    return str(value)
+
+
+def _explain_detail_or_facts(description: str | None, **facts: Any) -> str | None:
+    """``description`` if given, else the static facts about a source, e.g. ``on=id, date; how=inner``.
+
+    It is the ``explain_detail`` of a source that combines other frames, so that ``explain()`` and the OpenTelemetry span
+    tell its instances apart. Facts that are None or empty are left out.
+    """
+    if description is not None:
+        return description
+    shown = [f"{key}={_format_fact(value)}" for key, value in facts.items() if value is not None and value != [] and value != ()]
+    return "; ".join(shown) or None
+
+
 def _limit_before_filter(io_source):
     """Read ``n_rows`` source rows before applying ``predicate`` when Polars passes both.
 

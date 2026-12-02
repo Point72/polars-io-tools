@@ -35,7 +35,7 @@ from typing import Any, Literal
 import polars as pl
 
 from .restrict_visitor import restrict_expr_to_columns
-from .util import _is_in_collection, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, _is_in_collection, register_io_source_with_is_pure
 
 __all__ = ("pushdown_pivot",)
 
@@ -87,6 +87,7 @@ def pushdown_pivot(
     column_naming: Literal["auto", "combine"] = "auto",
     is_pure: bool = True,
     dense_on: bool = False,
+    description: str | None = None,
 ) -> pl.LazyFrame:
     """
     Like ``source.pivot(on, on_columns=on_columns, ...)`` but pushdown-friendly.
@@ -116,6 +117,8 @@ def pushdown_pivot(
 
             Has no effect when no upstream ``on`` filter is synthesized (no projection, full projection, or
             ``maintain_order=True``).
+        description (str | None, default None): Optional free-form description of this source instance, shown by
+            ``explain()`` on polars 2 and attached to its OpenTelemetry span (``explain_detail``). Defaults to ``on``, ``index`` and ``values``.
 
     Returns:
         pl.LazyFrame: A LazyFrame whose output is identical to the equivalent ``source.pivot(...)`` call, but which the optimizer can push
@@ -296,4 +299,5 @@ def pushdown_pivot(
         source_generator,
         schema=lambda: _resolve()["declared_schema"],
         is_pure=is_pure,
+        explain_detail=_explain_detail_or_facts(description, on=on, index=index_cols, values=value_cols),
     )

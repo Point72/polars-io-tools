@@ -8,6 +8,7 @@ import contextlib
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import KW_ONLY, dataclass
+from datetime import date, timedelta
 
 import polars as pl
 import pytest
@@ -16,13 +17,17 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from polars_io_tools._compat import POLARS_GE_2
+from polars_io_tools import concat_named, pushdown_pivot, pushdown_unpivot
+from polars_io_tools._compat import POLARS_GE_2, POLARS_PUSHES_ASOF_FILTERS
+from polars_io_tools.io_sources.join import filtered_join, filtered_join_asof
 from polars_io_tools.io_sources.profiling import (
     get_source_span_parent,
     profile_io_source_iterator,
     set_source_span_parent,
     wrap_io_source_with_profiling,
 )
+from polars_io_tools.io_sources.pushdown_combine import FilterSpec, pushdown_combine
+from polars_io_tools.io_sources.ts import ts_with_columns
 from polars_io_tools.io_sources.util import register_io_source_with_is_pure
 from polars_io_tools.tests.helpers.cases import as_params
 
@@ -607,3 +612,99 @@ def test_explain_labels_forwarded_to_register_io_source_when_supported(monkeypat
 
     assert captured["explain_name"] == "tickstore.trades"
     assert captured["explain_detail"] == "collection=trades"
+
+
+# Sources that combine other frames, built from these frames, and the label each registers.
+_LEFT = pl.LazyFrame({"date": [date(2024, 1, 1)], "id": [1], "v": [1]})
+_RIGHT = pl.LazyFrame({"date": [date(2024, 1, 1)], "k": [1], "w": [1]})
+
+
+@dataclass(frozen=True)
+class CompositeLabelCase:
+    """A source that combines other frames, and the ``explain_name`` and ``explain_detail`` it registers."""
+
+    id: str
+    _: KW_ONLY
+    build: Callable[[], object]
+    explain_name: str
+    explain_detail: str
+    marks: tuple = ()
+
+
+COMPOSITE_LABELS = [
+    CompositeLabelCase(
+        "filtered_join",
+        build=lambda: filtered_join(_LEFT, _RIGHT, left_on="id", right_on="k"),
+        explain_name="filtered_join",
+        explain_detail="left_on=id; right_on=k; how=inner",
+    ),
+    CompositeLabelCase(
+        "filtered_join_with_description",
+        build=lambda: filtered_join(_LEFT, _RIGHT, on="date", description="trades and quotes"),
+        explain_name="filtered_join",
+        explain_detail="trades and quotes",
+    ),
+    CompositeLabelCase(
+        "filtered_join_asof",
+        build=lambda: filtered_join_asof(
+            _LEFT, _RIGHT, on="date", by_left="id", by_right="k", tolerance=timedelta(days=2, hours=3), log_explain=False
+        ),
+        explain_name="filtered_join_asof",
+        explain_detail="on=date; by_left=id; by_right=k; strategy=backward; tolerance=2d3h",
+        marks=pytest.mark.skipif(POLARS_PUSHES_ASOF_FILTERS, reason="filtered_join_asof is a plain join_asof"),
+    ),
+    CompositeLabelCase(
+        "ts_with_columns",
+        build=lambda: ts_with_columns(_LEFT, pl.col("v").cum_sum(), index_col="date", linked_cols=["id"], lookback=timedelta(days=3)),
+        explain_name="ts_with_columns",
+        explain_detail="index_col=date; linked_cols=id; lookback=3d",
+    ),
+    CompositeLabelCase(
+        "pushdown_combine",
+        build=lambda: pushdown_combine(
+            {"left": (_LEFT, {"date": FilterSpec(lookback=timedelta(days=5)), "id": FilterSpec()}), "right": (_RIGHT, {"date": FilterSpec()})},
+            lambda sources: sources["left"].join(sources["right"], on="date"),
+        ),
+        explain_name="pushdown_combine",
+        explain_detail="sources=left(date, id), right(date)",
+    ),
+    CompositeLabelCase(
+        "pushdown_pivot",
+        build=lambda: pushdown_pivot(_LEFT, "id", [1], index="date", values="v"),
+        explain_name="pushdown_pivot",
+        explain_detail="on=id; index=date; values=v",
+    ),
+    CompositeLabelCase(
+        "pushdown_unpivot",
+        build=lambda: pushdown_unpivot(_LEFT, index="date", on=["v"], description="v by date"),
+        explain_name="pushdown_unpivot",
+        explain_detail="v by date",
+    ),
+    CompositeLabelCase(
+        "concat_named",
+        build=lambda: concat_named({("p",): _LEFT, ("q",): _LEFT}, ["name"]),
+        explain_name="concat_named",
+        explain_detail="identifier_cols=name; frames=2",
+    ),
+]
+
+
+@pytest.mark.parametrize("case", as_params(COMPOSITE_LABELS))
+def test_composite_sources_register_their_name_and_static_facts(monkeypatch, case: CompositeLabelCase):
+    # Polars 2 prints these labels in explain(); without a description, the detail tells instances of one source apart.
+    from polars_io_tools.io_sources import util
+
+    captured = {}
+
+    def fake_register(io_source, *, schema, explain_name=None, explain_detail=None, **kwargs):
+        captured.update(explain_name=explain_name, explain_detail=explain_detail)
+        return pl.LazyFrame()
+
+    monkeypatch.setattr("polars.io.plugins.register_io_source", fake_register)
+    util._register_io_source_supports_explain_labels.cache_clear()
+    try:
+        case.build()
+    finally:
+        util._register_io_source_supports_explain_labels.cache_clear()
+
+    assert captured == {"explain_name": case.explain_name, "explain_detail": case.explain_detail}
