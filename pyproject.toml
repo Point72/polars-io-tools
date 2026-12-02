@@ -30,7 +30,7 @@ classifiers = [
 
 dependencies = [
     "packaging",
-    "polars>=1.8,<3",
+    "polars>=1.37.1,<3",
     "portion",
     "pydantic",
 ]
@@ -56,6 +56,8 @@ develop = [
     "bump-my-version",
     "check-dist",
     "codespell",
+    "dask[dataframe]",
+    "diskcache",
     "duckdb",
     "hatchling",
     "hypothesis>=6.100",
@@ -110,8 +112,9 @@ replace = 'version = "{new_version}"'
 
 [tool.coverage.run]
 branch = true
+core = "sysmon"
 omit = [
-    "polars_io_tools/tests/integration/",
+    "polars_io_tools/tests/*",
 ]
 
 [tool.coverage.report]
@@ -121,7 +124,7 @@ exclude_also = [
     "@(abc\\.)?abstractmethod",
 ]
 ignore_errors = true
-fail_under = 50
+fail_under = 85
 
 [tool.hatch.build]
 artifacts = []

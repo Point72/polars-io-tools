@@ -1,6 +1,42 @@
+import functools
 import os
+import sys
+import threading
 
 import pytest
+from polars.io import plugins
+
+_register_io_source = plugins.register_io_source
+
+
+def _trace_this_thread():
+    if sys.gettrace() is None and threading.gettrace() is not None:
+        sys.settrace(threading.gettrace())
+
+
+@functools.wraps(_register_io_source)
+def _register_traced_io_source(io_source, *args, **kwargs):
+    @functools.wraps(io_source)
+    def traced(*source_args):
+        _trace_this_thread()
+        frames = iter(io_source(*source_args))
+        try:
+            while True:
+                _trace_this_thread()
+                try:
+                    frame = next(frames)
+                except StopIteration:
+                    return
+                yield frame
+        finally:
+            if hasattr(frames, "close"):
+                frames.close()
+
+    return _register_io_source(traced, *args, **kwargs)
+
+
+if threading.gettrace() is not None:
+    plugins.register_io_source = _register_traced_io_source
 
 from polars_io_tools.testing import PredicateTracker
 from polars_io_tools.tests.helpers.cases import create_sample_data

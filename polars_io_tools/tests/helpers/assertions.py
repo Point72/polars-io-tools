@@ -123,7 +123,8 @@ def assert_pushdown(tracker: PredicateTracker, expected: ExpectedPushdown) -> No
     if expected.predicate is not None:
         assert (tracker.last_predicate is not None) == expected.predicate, f"pushed predicate: {tracker.last_predicate!r}"
     if isinstance(expected.projection, bool):
-        assert (tracker.last_with_columns is not None) == expected.projection, f"pushed projection: {tracker.last_with_columns!r}"
+        is_projected = tracker.last_with_columns is not None and set(tracker.last_with_columns) != set(tracker.df.columns)
+        assert is_projected == expected.projection, f"pushed projection: {tracker.last_with_columns!r}"
     elif expected.projection is not None:
         assert tracker.last_with_columns is not None and set(tracker.last_with_columns) == expected.projection, (
             f"pushed projection: {tracker.last_with_columns!r}"
