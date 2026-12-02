@@ -24,20 +24,6 @@ from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
 
 __all__ = ("PredicateAnalyzer", "PredicateTracker", "io_source_assert")
 
-# ``&`` and ``|`` reject integer operands in a filter. ``LOGICAL_AND``/``LOGICAL_OR`` (from ``all_horizontal`` and
-# ``any_horizontal``) are left out because they accept them.
-_BOOLEAN_OPS = (OperatorType.AND, OperatorType.OR)
-
-
-def _is_negated_column(node: Any) -> bool:
-    """Whether ``node`` is ``col.not()`` on a bare column."""
-    return (
-        isinstance(node, FunctionNode)
-        and node.function_type == BooleanFunctionType.NOT
-        and len(node.inputs) == 1
-        and isinstance(node.inputs[0], ColumnNode)
-    )
-
 
 def _materialize_columns(
     columns: str | Iterable[str] | pl.Expr | Iterable[pl.Expr],
@@ -594,23 +580,16 @@ class PredicateAnalyzer:
 
         return is_matching_eq, is_matching_is_in
 
-    def _find_boolean_column_filters(self, col_name: str) -> list[Any]:
-        """Find bare ``col`` and ``col.not()`` terms on the column that reach the root only through ``&`` and ``|``.
+    def _find_boolean_column_filters(self, col_name: str, node: Any) -> list[Any]:
+        """Find ``col`` and ``col.not()`` terms joined to ``node`` only by ``&`` and ``|``, which Polars 2.1+ pushes for ``col == True``/``False``.
 
-        In those positions the column is Boolean, so the terms mean ``col == True`` and ``col == False``. Polars 2.1
-        and later pushes those comparisons to sources in this simplified form.
+        ``&`` and ``|`` reject integer operands in a filter, so the column is Boolean there. ``any_horizontal`` and
+        ``all_horizontal`` (``LOGICAL_OR``/``LOGICAL_AND``) accept integers, so they are not searched.
         """
-        results: list[Any] = []
-
-        def walk(node: Any) -> None:
-            if isinstance(node, BinaryExprNode) and node.op in _BOOLEAN_OPS:
-                walk(node.left)
-                walk(node.right)
-            elif (isinstance(node, ColumnNode) and node.name == col_name) or (_is_negated_column(node) and node.inputs[0].name == col_name):
-                results.append(node)
-
-        walk(self.parsed)
-        return results
+        if isinstance(node, BinaryExprNode) and node.op in (OperatorType.AND, OperatorType.OR):
+            return self._find_boolean_column_filters(col_name, node.left) + self._find_boolean_column_filters(col_name, node.right)
+        column = node.inputs[0] if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.NOT else node
+        return [node] if isinstance(column, ColumnNode) and column.name == col_name else []
 
     def find_discrete_filter(self, col_name: str) -> Any | None:
         """
@@ -665,7 +644,7 @@ class PredicateAnalyzer:
         eq_filters = self.find_all_nodes_by_predicate(is_matching_eq)
 
         # Return IS_IN first, then EQ comparisons, then Boolean columns
-        return is_in_filters + eq_filters + self._find_boolean_column_filters(col_name)
+        return is_in_filters + eq_filters + self._find_boolean_column_filters(col_name, self.parsed)
 
     def extract_temporal_bounds(self, node: Any) -> tuple[date | datetime | None, date | datetime | None]:
         """
@@ -724,7 +703,7 @@ class PredicateAnalyzer:
         if isinstance(node, ColumnNode):
             return {True}
 
-        if _is_negated_column(node):
+        if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.NOT and isinstance(node.inputs[0], ColumnNode):
             return {False}
 
         return None
