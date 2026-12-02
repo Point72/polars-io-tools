@@ -15,7 +15,7 @@ import pytest
 from polars.testing import assert_frame_equal
 
 from polars_io_tools import join_between
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES, POLARS_PUSHES_ASOF_FILTERS
 from polars_io_tools.io_sources.base import BinaryExprNode, ColumnNode, FunctionNode, LiteralNode, get_literal_value, get_parsed_expr
 from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
 from polars_io_tools.io_sources.join import filtered_join_asof
@@ -440,6 +440,14 @@ def test_filtered_join_asof_without_tolerance_forward_pushes_only_the_user_filte
             assert atom.left.name == "timestamp"
             assert atom.op in (OperatorType.GT, OperatorType.GT_EQ)
             assert atom.right.value == _at(9, 5)
+
+
+def test_filtered_join_asof_is_plain_join_asof_when_polars_pushes_its_filters():
+    """From polars 2.1, ``filtered_join_asof`` returns plain ``join_asof``, whose plan shows both frames. Before, it
+    returns an IO source."""
+    kwargs = {"on": "timestamp", "tolerance": _ASOF_TOLERANCE}
+    joined = _TRADES.lazy().piot.filtered_join_asof(_QUOTES.lazy(), log_explain=False, **kwargs)
+    assert (joined.explain() == _TRADES.lazy().join_asof(_QUOTES.lazy(), **kwargs).explain()) == POLARS_PUSHES_ASOF_FILTERS
 
 
 # Left and right frames, join_asof arguments, and filters applied in turn to the same joined frame.

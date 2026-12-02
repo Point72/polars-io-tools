@@ -188,8 +188,9 @@ lf.piot.filtered_join_asof(lf2, *, left_on=None, right_on=None, on=None, by=None
 ```
 
 Asof join with the same right-side filter pushdown as `filtered_join`, expanding the
-pushed temporal range to respect `tolerance` and `strategy`. Only `timedelta` tolerances
-are currently supported.
+pushed temporal range to respect `tolerance` and `strategy`. Before Polars 2.1 only
+`timedelta` tolerances widen the pushed range. On Polars 2.1 and later, Polars does this
+pushdown itself, so this returns a plain `join_asof`.
 
 ### `ts_with_columns`
 
