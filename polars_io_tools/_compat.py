@@ -16,8 +16,27 @@ POLARS_HAS_COLLECT_BATCHES = version.parse(pl.__version__) >= version.parse("1.3
 # Polars 1.38.0 unified the partition interface
 POLARS_HAS_PARTITION_BY = version.parse(pl.__version__) >= version.parse("1.38.0")
 
+# Polars 1.42.0 started percent-decoding the paths of file:// URIs when it scans them.
+# Earlier versions look for the literal path, so a percent-encoded cache file path is not found.
+POLARS_DECODES_FILE_URIS = version.parse(pl.__version__) >= version.parse("1.42.0")
+
 # Nested streaming IO-source collection is enabled only on verified runtimes.
 # Earlier streaming engines can deadlock when nested caches share a small worker pool.
 POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN = version.parse(pl.__version__) >= version.parse("1.43.2")
+
+# NOTE, polars 1.42.x: 1.42.0 and 1.42.1 panic ("scalar ordering for mixed dtypes Datetime and Date") on a filter that
+# compares one column with dates and, in an is_between, with datetimes, or the reverse. pushdown_combine can build such
+# a filter by adding its own bounds to the query's, so on these versions it pushes nothing for such a column. Earlier
+# versions and 1.43.2 are not affected. 1.43.0 and 1.43.1 were yanked from PyPI and are untested, so they count as
+# affected. Delete this flag and its uses in pushdown_combine.py once 1.42.x is no longer supported.
+POLARS_PANICS_ON_MIXED_TEMPORAL_BETWEEN = version.parse("1.42.0") <= version.parse(pl.__version__) < version.parse("1.43.2")
+
+# Before polars 1.43.2, a sink run by the in-memory engine (the default for partitioned sinks) drops the predicate of
+# a nested loop join and writes every row pair (polars#27922). Such joins include a join_where on a != b, and a cross
+# join filtered by an | of conditions on both sides. Check for "NESTED LOOP JOIN" in the optimized plan.
+# NOTE, polars 1.42.x: 1.42.0 does not fix this fully. 1.42.0 and 1.42.1 still drop the predicate when the query reuses
+# the join or the cross join under it, e.g. in a self-join or a concat of two filters of one cross join, so they need
+# the workaround too.
+POLARS_SINK_DROPS_JOIN_PREDICATES = version.parse(pl.__version__) < version.parse("1.43.2")
 
 __all__ = ()

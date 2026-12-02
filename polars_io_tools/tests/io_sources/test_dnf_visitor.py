@@ -43,6 +43,7 @@ from polars_io_tools.io_sources.restrict_visitor import restrict_expr_to_columns
 from polars_io_tools.io_sources.set_visitor import convert_expr_to_valid_values
 from polars_io_tools.tests.helpers.assertions import assert_pushed_filter_keeps_rows
 from polars_io_tools.tests.helpers.cases import HOUR_US, NEW_YORK, NEW_YORK_FIRST_0130_US, as_params, epoch_ns
+from polars_io_tools.tests.helpers.polars_versions import polars_has
 from polars_io_tools.tests.helpers.property_checks import (
     SETTINGS,
     filter_a_source_receives,
@@ -1214,6 +1215,7 @@ class LongChainCase:
         ]
     ),
 )
+@pytest.mark.skipif(not polars_has("handles_long_chains"), reason="Polars overflows the stack and crashes the process")
 def test_ten_thousand_terms_complete_and_stay_sound(case: LongChainCase):
     """The DNF, the contradiction check, the value sets and the restriction to one column finish on a long chain and
     keep its rows. Polars itself needs about a minute to evaluate such a chain, so the kept rows come from Python."""
