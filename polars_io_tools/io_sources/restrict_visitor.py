@@ -119,15 +119,22 @@ class RestrictPredicateVisitor(ExprVisitor[pl.Expr | None]):
         self.result = None  # Will store the final restricted expression
         self.negated = is_negated
 
+    def visit(self, node: BaseExprNode) -> None:
+        # Restriction needs a pl.Expr to return. Nodes parsed from a plan have none.
+        if node.expr is None:
+            self.result = None
+            return
+        super().visit(node)
+
     def default_visit(self, node: BaseExprNode):
-        if _is_relevant(node.expr, self.columns):
+        if node.expr is not None and _is_relevant(node.expr, self.columns):
             self.result = ~node.expr if self.negated else node.expr
         else:
             self.result = None
 
     def visit_literal(self, node: LiteralNode) -> None:
         # A constant boolean (or null) holds on any frame, so it is kept: ``false`` keeps no rows anywhere.
-        if node.can_extract_literal and (node.value is None or isinstance(node.value, bool)):
+        if node.expr is not None and node.can_extract_literal and (node.value is None or isinstance(node.value, bool)):
             self.result = ~node.expr if self.negated else node.expr
         else:
             self.default_visit(node)
@@ -208,7 +215,7 @@ class RestrictPredicateVisitor(ExprVisitor[pl.Expr | None]):
         self.default_visit(node)
         if self.result is not None:
             return
-        if node.dtype == pl.Boolean and node.can_extract_literal and (node.value is None or isinstance(node.value, bool)):
+        if node.expr is not None and node.dtype == pl.Boolean and node.can_extract_literal and (node.value is None or isinstance(node.value, bool)):
             self.result = ~node.expr if self.negated else node.expr
         elif node.dtype == pl.Boolean and _is_boolean(node.input):
             # If casting a boolean expression to boolean, process the underlying expression for restriction.

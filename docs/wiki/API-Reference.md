@@ -501,6 +501,21 @@ cached partitions only.
 
 ## Utilities
 
+### `parse_plan`
+
+`parse_plan(lf)` returns the root of the query plan before optimization. For example,
+`lf.sort("x").head(5)` has a `Slice` root with a `Sort` input. Polars has already
+expanded selectors and inserted casts for keys with different types. Parsing does
+not collect rows or request batches from Python IO sources, but Polars may read
+file metadata to determine a scan's schema.
+
+`root.walk()` visits each node before its inputs, from left to right. Override a
+`PlanVisitor` method to skip a branch or handle a particular operator. Each
+expression root has an `output_name`; it cannot be evaluated as a `pl.Expr`.
+`parse_plan` raises `polars_io_tools.plan.UnsupportedPlanError` for an unsupported
+plan node or traverser version. For an unsupported expression, it returns the
+plan with an `UnknownNode` in place of that expression.
+
 ### `disable_optimizations`
 
 ```python

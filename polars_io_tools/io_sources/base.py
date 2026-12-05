@@ -2,10 +2,12 @@ import datetime
 import logging
 import warnings
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 import polars as pl
 from packaging import version
+from polars.datatypes import DataTypeClass
 
 try:
     from polars._plr import _expr_nodes as en  # polars >= 1.32
@@ -52,11 +54,19 @@ if version.parse(pl.__version__) < version.parse("1.28.0"):
 class BaseExprNode(BaseModel, ABC):
     """Base model for all expression nodes."""
 
-    expr: pl.Expr
+    expr: pl.Expr | None = None
+    output_name: str | None = None
     model_config = ConfigDict(
         arbitrary_types_allowed=True,  # Allow pl.Expr type
     )
     can_extract_literal: bool = False
+
+    def root_names(self) -> list[str]:
+        if self.expr is not None:
+            return self.expr.meta.root_names()
+        if isinstance(self, ColumnNode):
+            return [self.name]
+        return list(dict.fromkeys(name for child in self.get_children() for name in child.root_names()))
 
     @property
     def value(self) -> Any:
@@ -90,7 +100,7 @@ class ExtractableLiteralNode(BaseExprNode):
     def validate_can_extact_literal(self):
         # If we can extract a literal from this node
         # all([]) == True
-        if all(x.can_extract_literal for x in self.get_children()):
+        if self.expr is not None and all(x.can_extract_literal for x in self.get_children()):
             self.can_extract_literal = True
         return self
 
@@ -102,10 +112,11 @@ class ExtractableLiteralNode(BaseExprNode):
             return None
         if self._has_set_value:
             return self._value
-        else:
+        elif self.expr is not None:
             self._value = get_literal_value(self.expr)
             self._has_set_value = True
             return self._value
+        return FAILED_LITERAL_RESULT
 
 
 class AnonymousFunctionNode(ExtractableLiteralNode):
@@ -258,11 +269,15 @@ class FilterNode(BaseExprNode):
 
 
 class FunctionNode(ExtractableLiteralNode):
-    """Node representing a general function call."""
+    """Function call with named options and the original Polars ``function_data`` tuple.
+
+    Compare enum members by identity: different function families can have the same string value.
+    """
 
     inputs: list[BaseExprNode]
     function_type: FunctionType
     options: dict[str, Any] = Field(default_factory=dict)
+    function_data: tuple[Any, ...] = ()
 
     def accept(self, visitor: "ExprVisitor[T]") -> None:
         visitor.visit_function(self)
@@ -270,6 +285,35 @@ class FunctionNode(ExtractableLiteralNode):
     def get_children(self) -> list[BaseExprNode]:
         """Get all input nodes."""
         return self.inputs
+
+
+class AggNode(BaseExprNode):
+    name: str
+    arguments: list[BaseExprNode]
+    options: Any = None
+
+    def accept(self, visitor: "ExprVisitor[T]") -> None:
+        visitor.visit_agg(self)
+
+    def get_children(self) -> list[BaseExprNode]:
+        return self.arguments
+
+
+class WindowNode(BaseExprNode):
+    """Resolved window keys and mapping. Polars calls the default mapping ``groups_to_rows`` in this view."""
+
+    function: BaseExprNode
+    partition_by: list[BaseExprNode]
+    order_by: BaseExprNode | None
+    order_by_descending: bool
+    order_by_nulls_last: bool
+    mapping: str
+
+    def accept(self, visitor: "ExprVisitor[T]") -> None:
+        visitor.visit_window(self)
+
+    def get_children(self) -> list[BaseExprNode]:
+        return [self.function, *self.partition_by, *([self.order_by] if self.order_by is not None else [])]
 
 
 class GatherNode(BaseExprNode):
@@ -315,6 +359,25 @@ class LiteralNode(ExtractableLiteralNode):
     """Node representing a literal value."""
 
     can_extract_literal: bool = True  # we can always extract a literal value from this node
+    dtype: pl.DataType | None = None
+    _series: pl.Series | None = PrivateAttr(None)
+
+    @classmethod
+    def from_arena(cls, value: Any, dtype: pl.DataType) -> "LiteralNode":
+        from polars._plr import PySeries
+
+        node = cls(dtype=dtype)
+        if isinstance(value, PySeries):
+            node._series = pl.Series._from_pyseries(value)
+        elif _lossless_python_dtype(dtype) or (isinstance(dtype, pl.Duration) and isinstance(value, int)):
+            # Polars returns scalar durations as integer ticks. Keep the ticks to check nanosecond precision.
+            node._series = pl.Series([value], dtype=dtype)
+        if node._series is not None:
+            values = node._series.to_list()
+            value = values[0] if len(values) == 1 else values
+        node._value = value
+        node._has_set_value = True
+        return node
 
     def accept(self, visitor: "ExprVisitor[T]") -> None:
         visitor.visit_literal(self)
@@ -502,6 +565,12 @@ class ExprVisitor(Generic[T]):
     def visit_function(self, node: FunctionNode) -> None:
         self.default_visit(node)
 
+    def visit_agg(self, node: AggNode) -> None:
+        self.default_visit(node)
+
+    def visit_window(self, node: WindowNode) -> None:
+        self.default_visit(node)
+
     def visit_explode(self, node: ExplodeNode) -> None:
         self.default_visit(node)
 
@@ -564,6 +633,8 @@ _FUNCTION_CATEGORY_MAP: list[tuple[type, str]] = [
         (getattr(en, "StringFunction", None), "StringExpr"),
         (getattr(en, "TemporalFunction", None), "TemporalExpr"),
         (getattr(en, "StructFunction", None), "StructExpr"),
+        (getattr(en, "RollingFunction", None), "Rolling"),
+        (getattr(en, "EwmFunction", None), "Ewm"),
     ]
     if cls is not None
 ]
@@ -574,6 +645,13 @@ _CLOSED_MAP = {"both": "Both", "left": "Left", "right": "Right", "none": "None"}
 _CAST_OPTIONS_MAP = {0: "Strict", 1: "NonStrict", 2: "Overflowing"}
 
 
+@dataclass
+class _ExpressionFrame:
+    expr: pl.Expr | None
+    view: Any
+    n_children: int
+
+
 class NodeTraverserParser:
     """Parse a :class:`pl.Expr` into a :class:`BaseExprNode` tree using polars' ``NodeTraverser`` for typed dispatch and ``expr.meta.pop()``
     for sub-expression attribution.
@@ -581,27 +659,36 @@ class NodeTraverserParser:
 
     def __init__(self) -> None:
         # Dispatch on the polars typed-view class.
-        self._parser_map: dict[type, Any] = {
-            en.Column: self._parse_column,
-            en.Literal: self._parse_literal,
-            en.Len: self._parse_len,
-            en.Cast: self._parse_cast,
-            en.Alias: self._parse_alias,
-            en.Sort: self._parse_sort,
-            en.BinaryExpr: self._parse_binary_expr,
-            en.Filter: self._parse_filter,
-            en.Gather: self._parse_gather,
-            en.SortBy: self._parse_sort_by,
-            en.Ternary: self._parse_ternary,
-            en.Slice: self._parse_slice,
-            en.Function: self._parse_function_expr,
+        self._parser_map: dict[type, tuple[Any, tuple[str, ...]]] = {
+            en.Column: (self._parse_column, ()),
+            en.Literal: (self._parse_literal, ()),
+            en.Len: (self._parse_len, ()),
+            en.Cast: (self._parse_cast, ("expr",)),
+            en.Alias: (self._parse_alias, ("expr",)),
+            en.Sort: (self._parse_sort, ("expr",)),
+            en.BinaryExpr: (self._parse_binary_expr, ("left", "right")),
+            en.Filter: (self._parse_filter, ("input", "by")),
+            en.Gather: (self._parse_gather, ("expr", "idx")),
+            en.SortBy: (self._parse_sort_by, ("expr", "by")),
+            en.Ternary: (self._parse_ternary, ("predicate", "truthy", "falsy")),
+            en.Slice: (self._parse_slice, ("input", "offset", "length")),
+            en.Function: (self._parse_function_expr, ("input",)),
+            en.Agg: (self._parse_agg, ("arguments",)),
+            en.Window: (self._parse_window, ("function", "partition_by", "order_by")),
         }
 
     def parse(self, expr: pl.Expr) -> BaseExprNode:
         """Parse a Polars expression into structured node types via the NodeTraverser API."""
         try:
             visitor = self._build_visitor(expr)
-            return self._parse(expr, visitor)
+            try:
+                [node_id], _ = visitor.add_expressions([expr._pyexpr])
+            except Exception:  # noqa: BLE001 -- Polars cannot lower every expression with the placeholder schema
+                node = UnknownNode(expr=expr, data={"reason": "node_traverser_refused"})
+            else:
+                node = self._read(visitor, node_id, expr)
+            node.output_name = expr.meta.output_name(raise_if_undetermined=False)
+            return node
         except Exception as e:
             log.warning("NodeTraverserParser unexpected failure: %s", e, exc_info=True)
             return ErrorNode(expr=expr, error=str(e))
@@ -610,150 +697,148 @@ class NodeTraverserParser:
         schema = {name: pl.Null for name in expr.meta.root_names()}
         return pl.LazyFrame(schema=schema)._ldf.visit()
 
-    def _view(self, visitor: Any, expr: pl.Expr) -> Any | None:
-        """Add ``expr`` to the traverser and return its typed view. Returns ``None`` if polars refuses or hasn't implemented the node — caller
-        falls back to :class:`UnknownNode`.
-        """
-        try:
-            [node_id], _ = visitor.add_expressions([expr._pyexpr])
-        except Exception:  # noqa: BLE001 -- intentional broad catch (defensive fallback)
-            return None
-        try:
-            return visitor.view_expression(node_id)
-        except (NotImplementedError, pl.exceptions.PanicException):
-            return None
+    def parse_arena(self, visitor: Any, node_id: int, output_name: str | None = None) -> BaseExprNode:
+        """Read a resolved expression by arena ID. Arena nodes have no executable ``pl.Expr``."""
+        node = self._read(visitor, node_id)
+        node.output_name = output_name
+        return node
 
-    def _parse(self, expr: pl.Expr, visitor: Any) -> BaseExprNode:
-        """Parse a single expression node by dispatching on the polars typed view's class.
-
-        Per-subtree errors are isolated here: a failure in one ``_parse_<kind>`` method collapses that subtree to an
-        :class:`ErrorNode` rather than the whole top-level expression.
-        """
-        # The typed view skips naming wrappers (alias, name.keep, ...), so skip them here too, or the children taken from
-        # ``meta.pop()`` would belong to the wrapper.
-        while len(children := expr.meta.pop()) == 1 and children[0].meta.undo_aliases().meta.eq(expr.meta.undo_aliases()):
-            expr = children[0]
-        obj = self._view(visitor, expr)
-        if obj is None:
-            # polars' NodeTraverser has no typed view for a few IR nodes that can appear in a pushed-down
-            # predicate -- notably list functions (``col.list.*``) and array functions (``col.arr.*``), which
-            # raise ``NotImplementedError`` from ``view_expression``. Those subtrees degrade to ``UnknownNode``
-            # here, so predicates containing them are not pushed down. Recovering them requires polars to
-            # expose ``ListFunction`` / ``ArrayFunction`` typed views *and* a matching entry in
-            # ``_FUNCTION_CATEGORY_MAP`` here; it will not resolve automatically from the polars change alone.
-            return UnknownNode(expr=expr, data={"reason": "node_traverser_refused"})
-        handler = self._parser_map.get(type(obj))
-        if handler is None:
-            return UnknownNode(expr=expr, data={"node_type": type(obj).__name__})
-        try:
-            return handler(expr, obj, visitor)
-        except Exception as e:  # noqa: BLE001 -- intentional broad catch (defensive fallback)
-            return ErrorNode(expr=expr, error=str(e))
+    def _read(self, visitor: Any, root: int, source: pl.Expr | None = None) -> BaseExprNode:
+        # Use a stack so long predicate chains don't hit Python's recursion limit.
+        stack: list[tuple[int, pl.Expr | None] | _ExpressionFrame] = [(root, source)]
+        nodes: list[BaseExprNode] = []
+        while stack:
+            item = stack.pop()
+            if isinstance(item, _ExpressionFrame):
+                start = len(nodes) - item.n_children
+                children = nodes[start:]
+                del nodes[start:]
+                handler, _ = self._parser_map[type(item.view)]
+                try:
+                    nodes.append(handler(item.expr, item.view, children))
+                except (AttributeError, IndexError, TypeError, ValueError, RuntimeError, pl.exceptions.PolarsError) as e:
+                    nodes.append(ErrorNode(expr=item.expr, error=str(e)))
+                continue
+            parts = None
+            node_id, expr = item
+            if expr is not None:
+                # Polars strips naming wrappers from its typed view.
+                while len(parts := expr.meta.pop()) == 1 and parts[0].meta.undo_aliases().meta.eq(expr.meta.undo_aliases()):
+                    expr = parts[0]
+            try:
+                obj = visitor.view_expression(node_id)
+            except (NotImplementedError, pl.exceptions.PanicException) as e:
+                data = {"node_id": node_id, "reason": str(e)} if expr is None else {"reason": "node_traverser_refused"}
+                nodes.append(UnknownNode(expr=expr, data=data))
+                continue
+            layout = self._parser_map.get(type(obj))
+            if layout is None:
+                nodes.append(UnknownNode(expr=expr, data={"node_type": type(obj).__name__}))
+                continue
+            _, fields = layout
+            ids: list[int] = []
+            for field in fields:
+                value = getattr(obj, field)
+                if value is not None:
+                    ids.extend(value if isinstance(value, list) else [value])
+            stack.append(_ExpressionFrame(expr, obj, len(ids)))
+            if parts is None or len(parts) != len(ids):
+                # Older Polars omits the quantile operand from meta.pop(); both IDs exist in the arena.
+                stack.extend((i, None) for i in reversed(ids))
+            else:
+                if isinstance(obj, en.SortBy):
+                    parts = [*reversed(parts[:-1]), parts[-1]]
+                elif isinstance(obj, en.Ternary):
+                    predicate, falsy, truthy = parts
+                    parts = [falsy, truthy, predicate]
+                stack.extend(zip(reversed(ids), parts, strict=True))
+        (node,) = nodes
+        return node
 
     # Leaves
-    def _parse_column(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
+    def _parse_column(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
         return ColumnNode(expr=expr, name=obj.name)
 
-    def _parse_literal(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        return LiteralNode(expr=expr)
+    def _parse_literal(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        return LiteralNode.from_arena(obj.value, obj.dtype) if expr is None else LiteralNode(expr=expr, dtype=obj.dtype)
 
-    def _parse_len(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
+    def _parse_len(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
         return LenNode(expr=expr)
 
     # Single-input wrappers
-    def _parse_cast(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        (input_expr,) = expr.meta.pop()
-        return CastNode(expr=expr, input=self._parse(input_expr, visitor), dtype=obj.dtype, options=_CAST_OPTIONS_MAP.get(obj.options))
+    def _parse_cast(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        (child,) = children
+        return CastNode(expr=expr, input=child, dtype=obj.dtype, options=_CAST_OPTIONS_MAP.get(obj.options))
 
-    def _parse_alias(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        (input_expr,) = expr.meta.pop()
-        return AliasNode(expr=expr, input=self._parse(input_expr, visitor), name=obj.name)
+    def _parse_alias(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        (child,) = children
+        return AliasNode(expr=expr, input=child, name=obj.name)
 
-    def _parse_sort(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        (input_expr,) = expr.meta.pop()
-        return SortNode(expr=expr, input=self._parse(input_expr, visitor), options={"options": obj.options})
+    def _parse_sort(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        (child,) = children
+        return SortNode(expr=expr, input=child, options={"options": obj.options})
 
     # Two-input
-    def _parse_binary_expr(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        children = list(reversed(expr.meta.pop()))
-        if len(children) != 2:
-            return ErrorNode(expr=expr, error=f"BinaryExpr expected 2 children, got {len(children)}")
+    def _parse_binary_expr(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
         op_name = repr(obj.op).rsplit(".", 1)[-1]
         op = _OPERATOR_NAME_MAP.get(op_name)
         if op is None:
             return UnknownNode(expr=expr, data={"unknown_op": op_name})
-        return BinaryExprNode(expr=expr, left=self._parse(children[0], visitor), op=op, right=self._parse(children[1], visitor))
+        left, right = children
+        return BinaryExprNode(expr=expr, left=left, op=op, right=right)
 
-    def _parse_filter(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        children = list(expr.meta.pop())
-        if len(children) < 2:
-            return ErrorNode(expr=expr, error="Filter expected 2 children")
-        return FilterNode(expr=expr, input=self._parse(children[0], visitor), by=self._parse(children[1], visitor))
+    def _parse_filter(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        child, by = children
+        return FilterNode(expr=expr, input=child, by=by)
 
-    def _parse_gather(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        children = list(expr.meta.pop())
-        if len(children) < 2:
-            return ErrorNode(expr=expr, error="Gather expected 2 children")
-        return GatherNode(
-            expr=expr,
-            input=self._parse(children[0], visitor),
-            idx=self._parse(children[1], visitor),
-            returns_scalar=bool(obj.scalar),
-        )
+    def _parse_gather(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        child, idx = children
+        return GatherNode(expr=expr, input=child, idx=idx, returns_scalar=bool(obj.scalar))
 
-    def _parse_sort_by(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        children = list(expr.meta.pop())
-        if len(children) < 2:
-            return ErrorNode(expr=expr, error="SortBy expected >=2 children")
-        return SortByNode(
-            expr=expr,
-            input=self._parse(children[0], visitor),
-            by=[self._parse(c, visitor) for c in children[1:]],
-            options={"sort_options": obj.sort_options},
-        )
+    def _parse_sort_by(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        child, *by = children
+        return SortByNode(expr=expr, input=child, by=by, options={"sort_options": obj.sort_options})
 
     # Three-input
-    def _parse_ternary(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        children = list(expr.meta.pop())
-        if len(children) != 3:
-            return ErrorNode(expr=expr, error="Ternary expected 3 children")
-        predicate_expr, falsy_expr, truthy_expr = children
-        return TernaryNode(
-            expr=expr,
-            predicate=self._parse(predicate_expr, visitor),
-            truthy=self._parse(truthy_expr, visitor),
-            falsy=self._parse(falsy_expr, visitor),
-        )
+    def _parse_ternary(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        predicate, truthy, falsy = children
+        return TernaryNode(expr=expr, predicate=predicate, truthy=truthy, falsy=falsy)
 
-    def _parse_slice(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        children = list(expr.meta.pop())
-        if len(children) != 3:
-            return ErrorNode(expr=expr, error="Slice expected 3 children")
-        return SliceNode(
-            expr=expr,
-            input=self._parse(children[0], visitor),
-            offset=self._parse(children[1], visitor),
-            length=self._parse(children[2], visitor),
-        )
+    def _parse_slice(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        child, offset, length = children
+        return SliceNode(expr=expr, input=child, offset=offset, length=length)
 
     # Variadic
-    def _parse_function_expr(self, expr: pl.Expr, obj: Any, visitor: Any) -> BaseExprNode:
-        child_exprs = list(reversed(expr.meta.pop()))
+    def _parse_agg(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        return AggNode(expr=expr, name=obj.name, arguments=children, options=obj.options)
+
+    def _parse_window(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
+        function, *keys = children
+        order_by = keys.pop() if obj.order_by is not None else None
+        if len(keys) != len(obj.partition_by):
+            raise ValueError("Window partition keys do not match expression children")
+        return WindowNode(
+            expr=expr,
+            function=function,
+            partition_by=keys,
+            order_by=order_by,
+            order_by_descending=obj.order_by_descending,
+            order_by_nulls_last=obj.order_by_nulls_last,
+            mapping=obj.options.kind,
+        )
+
+    def _parse_function_expr(self, expr: pl.Expr | None, obj: Any, children: list[BaseExprNode]) -> BaseExprNode:
         fn_enum, options = self._function_type_and_options(obj.function_data)
         return FunctionNode(
             expr=expr,
             function_type=fn_enum,
-            inputs=[self._parse(c, visitor) for c in child_exprs],
+            inputs=children,
             options=options,
+            function_data=obj.function_data,
         )
 
     def _function_type_and_options(self, function_data: tuple[Any, ...]) -> tuple[FunctionType, dict[str, Any]]:
-        """Resolve a ``Function.function_data`` tuple to ``(our function-type enum, options dict)``.
-
-        Only the option keys that downstream consumers actually inspect are populated. In production these are ``closed`` (range/dnf/sql)
-        and ``literal`` (sql); ``nulls_equal`` and ``strict`` are emitted for parity with one unmarked test assertion. Everything else
-        collapses to ``{}`` — the legacy parser's broader option dict is dead code on the predicate-pushdown path.
-        """
+        """Return the function category and any options recognized for this layout."""
         if not function_data:
             return GenericFunctionType.UNKNOWN, {}
         head, args = function_data[0], function_data[1:]
@@ -774,6 +859,30 @@ class NodeTraverserParser:
 def _named_function_options(category: str, name: str, args: tuple[Any, ...]) -> dict[str, Any]:
     if not args:
         return {}
+    if category == "Rolling":
+        if name == "CorrCov" and len(args) == 4:
+            return dict(zip(("window_size", "min_periods", "ddof", "is_corr"), args, strict=True))
+        if len(args) == 5:
+            window_size, min_periods, weights, center, extra = args
+            options = {"window_size": window_size, "min_periods": min_periods, "weights": weights, "center": center}
+            fields = {
+                "Std": ("ddof",),
+                "Var": ("ddof",),
+                "Quantile": ("quantile", "interpolation"),
+                "Skew": ("bias",),
+                "Kurtosis": ("fisher", "bias"),
+                "Rank": ("method", "seed"),
+            }.get(name, ())
+            if isinstance(extra, tuple) and len(extra) == len(fields):
+                options.update(zip(fields, extra, strict=True))
+            return options
+    if category == "Ewm":
+        if name in {"MeanBy", "SumBy"} and len(args) == 1:
+            return {"half_life_raw": args[0]}
+        if name == "Sum" and len(args) == 3:
+            return dict(zip(("alpha", "min_periods", "ignore_nulls"), args, strict=True))
+        if len(args) == 5:
+            return dict(zip(("alpha", "adjust", "bias", "min_periods", "ignore_nulls"), args, strict=True))
     if category == "Boolean" and name == "IsBetween":
         closed = args[0]
         if isinstance(closed, str):
@@ -821,15 +930,33 @@ def has_exact_value(node: BaseExprNode, *, collection: bool = False) -> bool:
     return _exact_literal(node, collection=collection) is not None
 
 
+def _lossless_python_dtype(dtype: pl.DataType | DataTypeClass) -> bool:
+    if isinstance(dtype, pl.List):
+        return _lossless_python_dtype(dtype.inner)
+    if isinstance(dtype, (pl.Duration, pl.Datetime)):
+        return dtype.time_unit != "ns"
+    return dtype.is_numeric() or dtype in (pl.String, pl.Boolean, pl.Binary, pl.Date, pl.Null)
+
+
+def _literal_series(node: BaseExprNode) -> pl.Series | None:
+    if node.expr is not None:
+        return pl.select(node.expr).to_series()
+    return node._series if isinstance(node, LiteralNode) else None
+
+
 def _exact_literal(node: BaseExprNode, *, collection: bool = False) -> pl.Series | None:
     """The values of ``node`` as a Series if :func:`has_exact_value` holds, else None."""
     if not node.can_extract_literal or node.value is FAILED_LITERAL_RESULT:
         return None
-    series = pl.select(node.expr).to_series()
+    series = _literal_series(node)
+    if series is None:
+        return None
     if isinstance(series.dtype, pl.List):
         if not collection or len(series) != 1:
             return None
         series = series[0]
+        if series is None:
+            return None
     elif not collection and len(series) != 1:
         return None
     if series.dtype.is_float() and series.is_nan().any():
@@ -856,7 +983,7 @@ def extract_column_name(node: BaseExprNode) -> str | None:
     # Check that this expression only references one column
     cur = node
     while True:
-        col_names = cur.expr.meta.root_names()
+        col_names = cur.root_names()
         if len(col_names) != 1:
             return None
 
@@ -910,7 +1037,7 @@ def extract_value_preserving_column_name(node: BaseExprNode, schema: pl.Schema |
     cur = node
     cast_targets: list[pl.DataType] = []
     while True:
-        col_names = cur.expr.meta.root_names()
+        col_names = cur.root_names()
         if len(col_names) != 1:
             return None
 
@@ -937,9 +1064,7 @@ def extract_value_preserving_column_name(node: BaseExprNode, schema: pl.Schema |
 def get_parsed_expr(expr_or_node: pl.Expr | BaseExprNode) -> BaseExprNode | None:
     """Parse a Polars expression or return the node if it's already parsed.
 
-    This is designed to be run after polars has applied its optimizations, such as the predicate passed to a custom io
-    plugin. Thus, we avoid handling some Polars expressions that cannot be passed as such, for example, like polars
-    window functions or aggregations.
+    Unsupported expression kinds are represented by ``UnknownNode``.
     """
     if isinstance(expr_or_node, BaseExprNode):
         return expr_or_node

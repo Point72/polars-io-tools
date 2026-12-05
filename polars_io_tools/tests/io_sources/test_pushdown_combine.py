@@ -1978,7 +1978,6 @@ def test_compute_output_schema(case: OutputSchemaCase):
     assert dict(_compute_output_schema(sources, case.combine)) == case.expected_schema
 
 
-@pytest.mark.xfail(strict=True, raises=pl.exceptions.PanicException, reason="a Polars panic on an out-of-range literal breaks the parser")
 def test_out_of_range_datetime_literal_does_not_crash_pushdown_combine():
     frame = pl.DataFrame({"t": pl.Series([1, None]).cast(pl.Datetime("us"))})
     huge = pl.lit(-(2**63), dtype=pl.Int64).cast(pl.Datetime("ms"))
