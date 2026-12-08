@@ -21,8 +21,9 @@ from hypothesis import example, given, strategies as st
 from polars.testing import assert_frame_equal
 
 import polars_io_tools.io_sources  # noqa: F401
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS
 from polars_io_tools.io_sources import util
-from polars_io_tools.io_sources.util import _exclusion_from_frame, register_io_source_with_is_pure
+from polars_io_tools.io_sources.util import _exclusion_from_frame, _known_sorted, register_io_source_with_is_pure
 from polars_io_tools.tests.helpers.assertions import failure_note
 from polars_io_tools.tests.helpers.cases import HOUR_US, NEW_YORK_FIRST_0130_US, as_params
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
@@ -938,3 +939,13 @@ class TestpiotCachePickle:
         payload = f"cpolars_io_tools.io_sources.{case.module_name}\n{case.symbol}\n.".encode("ascii")
         dependency = cloudpickle.loads(payload)
         assert cloudpickle.loads(cloudpickle.dumps(dependency)) is dependency
+
+
+@pytest.mark.parametrize(("partition_cols", "known"), [((), True), (("p",), False)], ids=["unpartitioned", "partitioned"])
+def test_cache_output_is_hinted_sorted_by_order_by_only_without_partitions(partition_cols, known):
+    df = pl.DataFrame({"k": [4, 1, 3, 2, 6, 5], "j": [0, 1, 0, 1, 0, 1], "p": [1, 0, 1, 0, 0, 1], "v": range(6)})
+    cached = df.lazy().piot.cache({}, order_by=["j", "k"], partition_cols=partition_cols)
+    out = cached.filter(pl.col("v") > 0).collect()
+    if not partition_cols:
+        assert_frame_equal(out, out.sort("j", "k"))
+    assert _known_sorted(cached, ["j", "k"]) == (known and POLARS_ELIDES_SORTED_SORTS)
