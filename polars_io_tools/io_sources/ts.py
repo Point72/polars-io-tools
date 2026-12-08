@@ -5,7 +5,7 @@ from collections.abc import Callable
 import polars as pl
 
 from .pushdown_combine import FilterSpec, _pushdown_combine
-from .util import _explain_detail_or_facts
+from .util import _explain_detail_or_facts, _known_sorted
 
 __all__ = ("ts_with_columns",)
 
@@ -82,12 +82,14 @@ def ts_with_columns(
         lookahead (timedelta): How far forward to extend from the filter dates. Similar to lookback, this expands the upper bound of the converted intervals so downstream operations can access near-future data when needed.
         linked_cols (List[str]): Columns whose filters should be converted to index_col filters. Specifically, all filters on these columns will be relaxed by looking backwards by `lookback` amount and applied to the `index_col` instead.
         log_explain (bool, default False): If True, logs the query plans for debugging purposes.
-        description (str | None, default None): Optional free-form description of this source instance, shown by ``explain()`` on polars 2 and attached to its OpenTelemetry span (``explain_detail``). Defaults to the index column, linked columns, lookback and lookahead.
+        description (str | None, default None): Optional free-form description of this source instance, attached to its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to the index column, linked columns, lookback and lookahead. On polars 2 ``explain()`` shows the whole plan behind the source instead, and this is not used.
         _disable_optimizations (bool, default False): If True, replaces ts_with_columns by with_columns, disabling the push down optimizations we perform.
         expressions (pl.Expr | List[pl.Expr] | Callable[[pl.LazyFrame], pl.LazyFrame], default None): Deprecated.
 
     Returns:
-        pl.LazyFrame: A LazyFrame with the expressions applied after efficient filtering
+        pl.LazyFrame: A LazyFrame with the expressions applied after efficient filtering. When the expressions are a list that
+        leaves ``index_col`` unchanged and Polars already knows the input is sorted by ``index_col``, the result is marked
+        sorted by it too, so Polars skips a later sort on that column.
     """
     if index_col is None:
         if len(exprs) == 0:
@@ -144,10 +146,25 @@ def ts_with_columns(
                 lf = lf.with_columns(expressions)
         return lf
 
-    return _pushdown_combine(
+    lf = _pushdown_combine(
         sources={"main": (self, filter_specs)},
         combine=combine,
         log_explain=log_explain,
         description=_explain_detail_or_facts(description, index_col=index_col, linked_cols=linked_cols, lookback=lookback, lookahead=lookahead),
         explain_name="ts_with_columns",
     )
+    if not callable(expressions) and not _may_overwrite(expressions, index_col) and _known_sorted(self, [index_col]):
+        return lf.set_sorted(index_col)
+    return lf
+
+
+def _may_overwrite(expressions: list, column: str) -> bool:
+    for expr in expressions:
+        if not isinstance(expr, pl.Expr):
+            return True
+        try:
+            if expr.meta.output_name() == column:
+                return True
+        except pl.exceptions.PolarsError:
+            return True
+    return False

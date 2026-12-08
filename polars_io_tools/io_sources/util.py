@@ -4,9 +4,10 @@ import functools
 import inspect
 import logging
 import math
+import operator
 import os
 import socket
-from collections.abc import Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from datetime import date, datetime, timedelta
 from enum import Enum
 from graphlib import TopologicalSorter
@@ -17,7 +18,13 @@ import polars as pl
 import portion
 from packaging import version
 
-from .._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_GE_2, POLARS_HAS_COLLECT_BATCHES, POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
+from .._compat import (
+    POLARS_ELIDES_SORTED_SORTS,
+    POLARS_GE_2,
+    POLARS_HAS_COLLECT_BATCHES,
+    POLARS_HAS_LAZYFRAME_RESOLVER,
+    POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN,
+)
 
 log = logging.getLogger(__name__)
 
@@ -617,6 +624,69 @@ def _known_sort_columns(lf: pl.LazyFrame) -> list[str]:
             if _known_sorted(lf, columns[:end]):
                 return columns[:end]
     return []
+
+
+if POLARS_HAS_LAZYFRAME_RESOLVER:
+    from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
+
+    class _PlanResolver(LazyFrameResolver):
+        def __init__(self, build: Callable[[pl.Expr | None, list[str] | None], pl.LazyFrame], schema: Callable[[], Any]) -> None:
+            self._build = build
+            self._schema = schema
+
+        def schema(self) -> Any:
+            try:
+                return self._schema()
+            except Exception as e:
+                raise pl.exceptions.ComputeError(f"{type(self).__name__} failed: {e.__class__.__name__}: {e}") from e
+
+        def resolve_lazyframe(
+            self,
+            *,
+            projection: list[str] | None,
+            limit: int | None,
+            filters: list[Any],
+            filter_columns: list[str],
+            filter_drop_columns_idx: int | None,
+            existing_resolved_version_key: str | None,
+        ) -> tuple[pl.LazyFrame, ResolvedLazyFrameProps]:
+            predicate = functools.reduce(operator.and_, (f.expr for f in filters)) if filters else None
+            columns = None if projection is None else list(dict.fromkeys([*projection, *filter_columns]))
+            try:
+                lf = self._build(predicate, columns)
+            except Exception as e:
+                raise pl.exceptions.ComputeError(f"{type(self).__name__} failed: {e.__class__.__name__}: {e}") from e
+            if predicate is not None:
+                lf = lf.filter(predicate)
+            if columns is not None:
+                lf = lf.select(columns) if columns else lf.drop("*")
+            if limit is not None:
+                lf = lf.head(limit)
+            return lf, ResolvedLazyFrameProps(applied_filters=range(len(filters)))
+
+    class _PushdownCombineResolver(_PlanResolver):
+        pass
+
+    class _TsWithColumnsResolver(_PlanResolver):
+        pass
+
+    class _PushdownPivotResolver(_PlanResolver):
+        pass
+
+    class _PushdownUnpivotResolver(_PlanResolver):
+        pass
+
+    _PushdownCombineResolver.__name__ = "pushdown_combine"
+    _TsWithColumnsResolver.__name__ = "ts_with_columns"
+    _PushdownPivotResolver.__name__ = "pushdown_pivot"
+    _PushdownUnpivotResolver.__name__ = "pushdown_unpivot"
+    _PLAN_RESOLVERS = {
+        cls.__name__: cls for cls in (_PushdownCombineResolver, _TsWithColumnsResolver, _PushdownPivotResolver, _PushdownUnpivotResolver)
+    }
+
+
+def _register_plan(build: Callable[[pl.Expr | None, list[str] | None], pl.LazyFrame], schema: Callable[[], Any], explain_name: str) -> pl.LazyFrame:
+    return _PLAN_RESOLVERS[explain_name](build, schema).lazy()
 
 
 def _limit_before_filter(io_source):

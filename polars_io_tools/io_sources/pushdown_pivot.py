@@ -34,8 +34,9 @@ from typing import Any, Literal
 
 import polars as pl
 
+from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER
 from .restrict_visitor import restrict_expr_to_columns
-from .util import _explain_detail_or_facts, _is_in_collection, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, _is_in_collection, _register_plan, register_io_source_with_is_pure
 
 __all__ = ("pushdown_pivot",)
 
@@ -104,7 +105,7 @@ def pushdown_pivot(
             first-appearance ordering matches a bare pivot.
         separator, column_naming: Forwarded to the underlying ``pivot``.
         is_pure (bool, default True): Whether the underlying source is pure (deterministic). Forwarded to
-            ``register_io_source``.
+            ``register_io_source`` on polars 1. On polars 2 the plan is inlined, and this is not used.
         dense_on (bool, default False): Caller's assertion that every ``index`` value in the source has at least one row for every value in ``on_columns``.
             When the wrapper synthesizes an upstream row filter ``on ∈ S`` (because the downstream selects only some pivoted
             output columns), that filter drops index values that have no row for any value in ``S``. Bare ``pl.LazyFrame.pivot``
@@ -117,8 +118,9 @@ def pushdown_pivot(
 
             Has no effect when no upstream ``on`` filter is synthesized (no projection, full projection, or
             ``maintain_order=True``).
-        description (str | None, default None): Optional free-form description of this source instance, shown by
-            ``explain()`` on polars 2 and attached to its OpenTelemetry span (``explain_detail``). Defaults to ``on``, ``index`` and ``values``.
+        description (str | None, default None): Optional free-form description of this source instance, attached to
+            its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to ``on``, ``index`` and ``values``. On
+            polars 2 ``explain()`` shows the whole plan behind the source instead, and this is not used.
 
     Returns:
         pl.LazyFrame: A LazyFrame whose output is identical to the equivalent ``source.pivot(...)`` call, but which the optimizer can push
@@ -183,12 +185,7 @@ def pushdown_pivot(
         )
         return _resolved
 
-    def source_generator(
-        with_columns: list[str] | None,
-        predicate: pl.Expr | None,
-        n_rows: int | None,
-        batch_size: int | None,
-    ) -> Iterator[pl.DataFrame]:
+    def build(predicate: pl.Expr | None, with_columns: list[str] | None) -> pl.LazyFrame:
         state = _resolve()
         source_cols: list[str] = state["source_cols"]
         declared_schema: pl.Schema = state["declared_schema"]
@@ -263,25 +260,32 @@ def pushdown_pivot(
 
         pivot_on_columns = needed_on if push_on_filter else on_values
         if needed:
-            result_df = subset.collect().pivot(on, on_columns=pivot_on_columns, **pivot_kwargs)
+            result_lf = subset.pivot(on, on_columns=pivot_on_columns, **pivot_kwargs)
             if push_on_filter and not dense_on:
                 # Recover index values dropped by the synthesized `on ∈ S` filter: bare pivot would have produced one row
                 # per distinct(source.index) (with nulls in unmatched cells).
                 recovery = source
                 if pred_index_safe is not None:
                     recovery = recovery.filter(pred_index_safe)
-                full_index_df = recovery.select(index_cols).unique().collect()
-                result_df = full_index_df.join(result_df, on=index_cols, how="left", nulls_equal=True)
+                full_index = recovery.select(index_cols).unique()
+                result_lf = full_index.join(result_lf, on=index_cols, how="left", nulls_equal=True)
         else:
-            result_df = subset.collect().unique(subset=index_cols, maintain_order=True)
+            result_lf = subset.unique(subset=index_cols, maintain_order=True)
 
-        missing_declared = [c for c in declared_cols if c not in result_df.columns]
+        result_cols = result_lf.collect_schema().names()
+        missing_declared = [c for c in declared_cols if c not in result_cols]
         if missing_declared:
             null_exprs = [pl.lit(None).cast(declared_schema[c]).alias(c) for c in missing_declared]
-            result_df = result_df.with_columns(null_exprs)
-        result_df = result_df.select(declared_cols)
+            result_lf = result_lf.with_columns(null_exprs)
+        return result_lf.select(declared_cols)
 
-        result_lf = result_df.lazy()
+    def source_generator(
+        with_columns: list[str] | None,
+        predicate: pl.Expr | None,
+        n_rows: int | None,
+        batch_size: int | None,
+    ) -> Iterator[pl.DataFrame]:
+        result_lf = build(predicate, with_columns)
         if predicate is not None:
             result_lf = result_lf.filter(predicate)
         if with_columns is not None:
@@ -295,6 +299,8 @@ def pushdown_pivot(
         else:
             yield from out.iter_slices(n_rows=batch_size)
 
+    if POLARS_HAS_LAZYFRAME_RESOLVER:
+        return _register_plan(build, lambda: _resolve()["declared_schema"], "pushdown_pivot")
     return register_io_source_with_is_pure(
         source_generator,
         schema=lambda: _resolve()["declared_schema"],

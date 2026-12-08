@@ -30,9 +30,10 @@ from typing import Any
 
 import polars as pl
 
+from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER
 from .restrict_visitor import restrict_expr_to_columns
 from .set_visitor import convert_expr_to_valid_values
-from .util import _explain_detail_or_facts, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, _register_plan, register_io_source_with_is_pure
 
 __all__ = ("pushdown_unpivot",)
 
@@ -58,9 +59,11 @@ def pushdown_unpivot(
         on (Sequence[str], optional): The value columns to unpivot. Defaults to all non-index columns of ``source``.
         variable_name (str, default "variable"): Name of the variable column in the output.
         value_name (str, default "value"): Name of the value column in the output.
-        is_pure (bool, default True): Whether the underlying source is pure (deterministic). Forwarded to ``register_io_source``.
-        description (str | None, default None): Optional free-form description of this source instance, shown by
-            ``explain()`` on polars 2 and attached to its OpenTelemetry span (``explain_detail``). Defaults to ``index`` and ``on``.
+        is_pure (bool, default True): Whether the underlying source is pure (deterministic). Forwarded to ``register_io_source``
+            on polars 1. On polars 2 the plan is inlined, and this is not used.
+        description (str | None, default None): Optional free-form description of this source instance, attached to
+            its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to ``index`` and ``on``. On polars 2
+            ``explain()`` shows the whole plan behind the source instead, and this is not used.
 
     Returns:
         pl.LazyFrame: A LazyFrame whose output is identical to the equivalent ``source.unpivot(...)`` call, but which the optimizer can
@@ -100,12 +103,7 @@ def pushdown_unpivot(
         )
         return _resolved
 
-    def source_generator(
-        with_columns: list[str] | None,
-        predicate: pl.Expr | None,
-        n_rows: int | None,
-        batch_size: int | None,
-    ) -> Iterator[pl.DataFrame]:
+    def build(predicate: pl.Expr | None, with_columns: list[str] | None) -> pl.LazyFrame:
         state = _resolve()
         source_cols: list[str] = state["source_cols"]
         on_cols: list[str] = state["on_cols"]
@@ -130,15 +128,10 @@ def pushdown_unpivot(
             internal_on = list(on_cols)
 
         if not internal_on:
-            empty = pl.DataFrame(schema=declared_schema)
-            if with_columns is not None:
-                empty = empty.select(with_columns)
-            yield empty
-            return
+            return pl.LazyFrame(schema=declared_schema)
 
         wc_set = set(with_columns) if with_columns is not None else set()
         need_value = (value_name in pred_root_names) or (value_name in wc_set) or (with_columns is None)
-        need_variable = (variable_name in pred_root_names) or (variable_name in wc_set) or (with_columns is None)
 
         internal_cols: list[str] = []
         for c in index_cols:
@@ -172,13 +165,21 @@ def pushdown_unpivot(
                 value_name=value_name,
             )
         else:
-            base = subset.collect()
-            if need_variable:
-                parts = [base.with_columns(pl.lit(v, dtype=declared_schema[variable_name]).alias(variable_name)) for v in internal_on]
-            else:
-                parts = [base] * len(internal_on)  # N references; pl.concat materialises N identical copies
-            result_lf = pl.concat(parts, how="vertical").lazy() if parts else pl.DataFrame(schema=declared_schema).lazy()
+            result_lf = (
+                subset.with_columns(pl.lit(None, dtype=pl.Null).alias(v) for v in internal_on)
+                .unpivot(index=internal_cols, on=internal_on, variable_name=variable_name, value_name=value_name)
+                .with_columns(pl.col(variable_name).cast(declared_schema[variable_name]))
+                .drop(value_name)
+            )
+        return result_lf
 
+    def source_generator(
+        with_columns: list[str] | None,
+        predicate: pl.Expr | None,
+        n_rows: int | None,
+        batch_size: int | None,
+    ) -> Iterator[pl.DataFrame]:
+        result_lf = build(predicate, with_columns)
         if predicate is not None:
             result_lf = result_lf.filter(predicate)
 
@@ -194,6 +195,8 @@ def pushdown_unpivot(
         else:
             yield from result_df.iter_slices(n_rows=batch_size)
 
+    if POLARS_HAS_LAZYFRAME_RESOLVER:
+        return _register_plan(build, lambda: _resolve()["declared_schema"], "pushdown_unpivot")
     return register_io_source_with_is_pure(
         source_generator,
         schema=lambda: _resolve()["declared_schema"],

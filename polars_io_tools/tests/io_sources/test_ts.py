@@ -13,7 +13,8 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools.io_sources.util import _known_sorted
 from polars_io_tools.testing import PredicateTracker
 from polars_io_tools.tests.helpers.assertions import assert_pushed_time_bounds
 from polars_io_tools.tests.helpers.cases import as_params
@@ -344,3 +345,25 @@ class TestTsWithColumnsPickle:
         expected = lf.collect()
         result = lf_unpickled.collect()
         assert_frame_equal(result, expected)
+
+
+_DAYS = pl.DataFrame({"t": [date(2024, 1, d) for d in range(1, 9)], "v": range(8)})
+
+
+@pytest.mark.parametrize(
+    ("frame", "expressions", "known"),
+    [
+        pytest.param(_DAYS.lazy().set_sorted("t"), [(pl.col("v") * 2).alias("w")], True, id="sorted_input"),
+        pytest.param(_DAYS.lazy().set_sorted("t"), [], True, id="no_expressions"),
+        pytest.param(_DAYS.lazy().set_sorted("t"), [pl.col("t").shift().alias("t")], False, id="overwrites_index_col"),
+        pytest.param(_DAYS.lazy().set_sorted("t"), [pl.all().shift()], False, id="multiple_outputs"),
+        pytest.param(_DAYS.lazy().set_sorted("t"), lambda lf: lf.with_columns(w=pl.col("v") * 2), False, id="callable"),
+        pytest.param(_DAYS.reverse().lazy(), [(pl.col("v") * 2).alias("w")], False, id="unsorted_input"),
+    ],
+)
+def test_ts_with_columns_keeps_a_known_sort_on_index_col(frame, expressions, known):
+    lf = frame.piot.ts_with_columns(expressions, index_col="t", lookback=timedelta(days=1))
+    assert _known_sorted(lf, ["t"]) == (known and POLARS_ELIDES_SORTED_SORTS)
+    query = lf.filter(pl.col("t") >= date(2024, 1, 4)).sort("t")
+    plain = frame.pipe(expressions) if callable(expressions) else frame.with_columns(expressions)
+    assert_frame_equal(query.collect(), plain.filter(pl.col("t") >= date(2024, 1, 4)).sort("t").collect())
