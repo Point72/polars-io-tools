@@ -2395,6 +2395,12 @@ def cache_parquet(
         yield from _collect_cache_scan(make_scan, schema, with_columns, batch_size, time_unit_dir, retry=not (no_write and upstream_lf is not None))
 
     detail = _explain_detail_or_facts(
-        description, cache_path=_location_fact(cache_path), date_column=date_column, time_unit=time_unit, cache_mode=cache_mode
+        description,
+        cache_path=_location_fact(cache_path),
+        date_column=date_column,
+        time_unit=time_unit,
+        cache_mode=cache_mode,
+        sort_by=_sort_cols,
+        descending=_sort_descending if any(_sort_descending) else None,
     )
     return register_io_source_with_is_pure(io_source=source_generator, schema=schema, validate_schema=False, explain_detail=detail)

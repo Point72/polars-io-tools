@@ -720,6 +720,12 @@ COMPOSITE_LABELS = [
         explain_detail="cache_path=cache; date_column=date; time_unit=monthly; cache_mode=cache",
     ),
     CompositeLabelCase(
+        "cache_parquet_sorted_files",
+        build=lambda: cache_parquet(_LEFT, "cache", "date", sort_by=["date", "id"], descending=[False, True]),
+        explain_name="cache_parquet",
+        explain_detail="cache_path=cache; date_column=date; time_unit=monthly; cache_mode=cache; sort_by=date, id; descending=False, True",
+    ),
+    CompositeLabelCase(
         "cache_memory",
         build=lambda: cache_memory(_LEFT, schema=_LEFT.collect_schema(), partition_cols="date"),
         explain_name="cache_memory",
