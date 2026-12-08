@@ -27,6 +27,7 @@ from hypothesis import assume, given, strategies as st
 from polars.testing import assert_frame_equal
 
 import polars_io_tools as cpl
+from polars_io_tools._compat import POLARS_HAS_LAZYFRAME_RESOLVER
 from polars_io_tools.io_sources.base import BinaryExprNode, FunctionNode
 from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
 from polars_io_tools.io_sources.pushdown_combine import (
@@ -2392,3 +2393,16 @@ class TestPushdownCombinePickle:
         expected = left_df.join(right_df, on=["date", "id"])
         result = lf_unpickled.collect()
         assert_frame_equal(result, expected, check_row_order=False)
+
+
+@pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="the plan behind pushdown_combine shows in explain() from polars 2.0")
+def test_explain_shows_the_plan_behind_pushdown_combine():
+    data = pl.LazyFrame({"date": [date(2024, 1, d) for d in range(1, 13)], "val": [float(d) for d in range(1, 13)]})
+    lf = pushdown_combine(
+        {"data": (data, {"date": FilterSpec(lookback=timedelta(days=3))})},
+        combine=lambda s: s["data"].with_columns(rs=pl.col("val").rolling_sum(3)),
+    )
+    plan = lf.filter(pl.col("date") >= date(2024, 1, 8)).explain()
+    assert plan.startswith("RESOLVER[name: pushdown_combine,")
+    assert 'FILTER col("date") >= 2024-01-05' in plan
+    assert "rolling_rsum" in plan
