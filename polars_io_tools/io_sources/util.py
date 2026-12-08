@@ -602,6 +602,23 @@ def _known_sorted(lf: pl.LazyFrame, columns: Sequence[str]) -> bool:
         return False
 
 
+def _known_sort_columns(lf: pl.LazyFrame) -> list[str]:
+    if not POLARS_ELIDES_SORTED_SORTS:
+        return []
+    try:
+        names = lf.collect_schema().names()
+        lines = [line for line in lf.explain().splitlines() if "hint.sorted(" in line or "SORT BY [" in line]
+    except pl.exceptions.PolarsError:
+        return []
+    for line in lines:
+        found = sorted((line.find(marker), name) for name in names for marker in (f"'{name}':", f'col("{name}")') if marker in line)
+        columns = list(dict.fromkeys(name for _, name in found))
+        for end in range(len(columns), 0, -1):
+            if _known_sorted(lf, columns[:end]):
+                return columns[:end]
+    return []
+
+
 def _limit_before_filter(io_source):
     """Read ``n_rows`` source rows before applying ``predicate`` when Polars passes both.
 

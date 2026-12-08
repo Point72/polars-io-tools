@@ -18,6 +18,7 @@ from polars.testing import assert_frame_equal
 
 from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_GE_2
 from polars_io_tools.io_sources.util import (
+    _known_sort_columns,
     _known_sorted,
     _resolve_endpoint_hostname,
     _storage_options_for,
@@ -1199,3 +1200,18 @@ def test_known_sorted_does_not_see_through_an_io_source():
     lf = register_io_source_with_is_pure(lambda *_: iter([_SORTABLE.sort("t")]), schema=_SORTABLE.schema)
     assert not _known_sorted(lf, ["t"])
     assert _known_sorted(lf.set_sorted("t"), ["t"]) == POLARS_ELIDES_SORTED_SORTS
+
+
+@pytest.mark.parametrize(
+    ("frame", "columns"),
+    [
+        pytest.param(_SORTABLE.lazy().set_sorted("t"), ["t"], id="hinted"),
+        pytest.param(_SORTABLE.lazy().sort("id", "t").filter(pl.col("x") > 7), ["id", "t"], id="sorted_by_two_columns"),
+        pytest.param(_SORTABLE.rename({"t": "t t", "id": "t"}).lazy().set_sorted("t t"), ["t t"], id="overlapping_names"),
+        pytest.param(_SORTABLE.lazy().sort("t", descending=True), [], id="sorted_descending"),
+        pytest.param(_SORTABLE.lazy().sort("t").with_columns(pl.col("t").shuffle(seed=1)), [], id="order_changed_after_sort"),
+        pytest.param(_SORTABLE.lazy(), [], id="unsorted"),
+    ],
+)
+def test_known_sort_columns(frame, columns):
+    assert _known_sort_columns(frame) == (columns if POLARS_ELIDES_SORTED_SORTS else [])

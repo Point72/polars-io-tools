@@ -7,7 +7,8 @@ import pytest
 from polars.testing import assert_frame_equal
 
 import polars_io_tools.io_sources  # noqa: F401
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools.io_sources.util import _known_sorted
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars, assert_translated_text
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
 from polars_io_tools.tests.helpers.polars_versions import polars_has
@@ -92,3 +93,12 @@ class TestpiotDebugPickle:
 
         result = lf_unpickled.collect()
         assert_frame_equal(result, df)
+
+
+@pytest.mark.parametrize("hinted", [True, False], ids=["sorted_input", "unsorted_input"])
+def test_debug_keeps_the_known_sort_order_of_its_input(hinted):
+    df = pl.DataFrame({"t": [1, 2, 3, 4], "x": [9, 8, 7, 6]})
+    source = df.lazy().set_sorted("t") if hinted else df.lazy()
+    debugged = source.piot.debug(log_level=logging.DEBUG)
+    assert _known_sorted(debugged, ["t"]) == (hinted and POLARS_ELIDES_SORTED_SORTS)
+    assert_frame_equal(debugged.filter(pl.col("x") < 9).sort("t").collect(), df.filter(pl.col("x") < 9))
