@@ -24,6 +24,10 @@ POLARS_DECODES_FILE_URIS = version.parse(pl.__version__) >= version.parse("1.42.
 # Earlier streaming engines can deadlock when nested caches share a small worker pool.
 POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN = version.parse(pl.__version__) >= version.parse("1.43.2")
 
+# Polars 1.40.0 started dropping a sort from the plan when it already knows the frame is sorted, e.g. after set_sorted.
+# Earlier versions keep the sort, so explain() cannot tell whether a plan is sorted.
+POLARS_ELIDES_SORTED_SORTS = version.parse(pl.__version__) >= version.parse("1.40.0")
+
 # Polars 2.1.0 pushes a filter on the on column of a join_asof to the right frame, widened by the tolerance and strategy,
 # which is what filtered_join_asof does. It also widens string and integer tolerances, and pushes a one-sided bound when
 # there is no tolerance.
