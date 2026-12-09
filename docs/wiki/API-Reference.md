@@ -360,6 +360,8 @@ Lazy source of synthetic linear-regression data `Y = X @ B + E` with Gaussian no
 Emits `x0..x{n_features-1}` and `y0..y{n_responses-1}`; with `use_weights=True` a `weight`
 column is added and noise is scaled so a WLS fit recovers `betas`. Row values are
 batch-independent for a fixed `seed`, and predicate/projection/`head` pushdowns apply.
+With `chunk_key` and `n_chunks`, rows are yielded chunk-by-chunk and the frame is marked
+sorted by `chunk_key`, so Polars skips a later sort on it.
 
 ### `scan_synthetic_panel`
 
@@ -373,8 +375,9 @@ scan_synthetic_panel(*, start_date, end_date, freq="1D", n_symbols=1, n_features
 Lazy source of synthetic panel data on a `(date, symbol)` grid, one row per pair over the
 business days in `[start_date, end_date]`. Same regression model as
 `scan_synthetic_regression`, plus optional decorative `categories` and per-group
-coefficients via `group_by=(name, values)`. Rows are yielded date-by-date so
-`.set_sorted("date").group_by("date")` streams cleanly.
+coefficients via `group_by=(name, values)`. Rows are yielded date-by-date and the frame is
+marked sorted by `date`, so Polars skips a later sort on it and `group_by("date")` streams
+cleanly.
 
 ## Writing sinks
 

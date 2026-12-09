@@ -15,7 +15,9 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS
 from polars_io_tools.io_sources import scan_synthetic_panel, scan_synthetic_regression
+from polars_io_tools.io_sources.sortedness import known_sorted
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars
 from polars_io_tools.tests.helpers.cases import as_params
 
@@ -346,6 +348,7 @@ def test_same_data(case: SameDataCase):
 
 
 _REGRESSION_2000_ROWS = {"n_samples": 2000, "n_features": 3, "seed": 0}
+_CHUNKED_REGRESSION_2000_ROWS = {**_REGRESSION_2000_ROWS, "chunk_key": "chunk", "n_chunks": 7}
 _REGRESSION_5000_ROWS_8_WORKERS = {"n_samples": 5000, "n_features": 5, "n_responses": 2, "seed": 1, "n_workers": 8}
 
 
@@ -371,6 +374,13 @@ class GeneratorPushdownCase:
             ),
             GeneratorPushdownCase("n_workers_pushdowns-head", kwargs=_REGRESSION_5000_ROWS_8_WORKERS, op=lambda lf: lf.head(321)),
             GeneratorPushdownCase("n_workers_pushdowns-select", kwargs=_REGRESSION_5000_ROWS_8_WORKERS, op=lambda lf: lf.select(["x0", "y1"])),
+            # a chunked scan is hinted sorted by its chunk key; the same queries return the same rows, also without the key
+            GeneratorPushdownCase("chunked_n_rows_pushdown_head", kwargs=_CHUNKED_REGRESSION_2000_ROWS, op=lambda lf: lf.head(137)),
+            GeneratorPushdownCase(
+                "chunked_predicate_and_projection_pushdown",
+                kwargs=_CHUNKED_REGRESSION_2000_ROWS,
+                op=lambda lf: lf.select("x0", "y0").filter(pl.col("x0") > 0),
+            ),
         ]
     ),
 )
@@ -384,9 +394,10 @@ def test_pushdown_matches_collected(case: GeneratorPushdownCase):
     assert got.height > 0
 
 
-def test_n_workers_head_pushdown_terminates_early():
-    """An early n_rows stops the pool without generating the declared rows."""
-    assert scan_synthetic_regression(n_samples=50_000_000, n_features=4, seed=1, n_workers=4).head(5).collect().height == 5
+@pytest.mark.parametrize("chunks", [{}, {"chunk_key": "chunk", "n_chunks": 50}], ids=["unchunked", "chunked"])
+def test_n_workers_head_pushdown_terminates_early(chunks):
+    """An early n_rows stops the pool without generating the declared rows, also below the sorted hint of a chunked scan."""
+    assert scan_synthetic_regression(n_samples=50_000_000, n_features=4, seed=1, n_workers=4, **chunks).head(5).collect().height == 5
 
 
 _FOUR_BUSINESS_DAYS = {"start_date": _PANEL_START, "end_date": _PANEL_END_4}
@@ -495,6 +506,19 @@ def test_chunked_key_sorted_and_sized():
     assert np.array_equal(df.group_by("chunk", maintain_order=True).len()["chunk"].to_numpy(), np.arange(n_chunks))
 
 
+def test_chunked_regression_is_hinted_sorted_by_chunk_key():
+    n_samples = 1003
+    lf = scan_synthetic_regression(n_samples=n_samples, n_features=3, chunk_key="chunk", n_chunks=7, seed=0)
+    assert known_sorted(lf, "chunk") == POLARS_ELIDES_SORTED_SORTS
+    assert not known_sorted(scan_synthetic_regression(n_samples=n_samples, n_features=3, seed=0), "x0")
+    for engine in ("in-memory", "streaming"):
+        out = lf.filter(pl.col("x0") > 0).collect(engine=engine)
+        assert 0 < out.height < n_samples
+        assert out["chunk"].is_sorted()
+    # the hint lets Polars skip this sort
+    assert_frame_equal(lf.sort("chunk", maintain_order=True).collect(), lf.collect())
+
+
 def test_panel_schema_and_shape():
     df = scan_synthetic_panel(
         start_date=_PANEL_START,
@@ -537,8 +561,29 @@ def test_panel_sorted_by_date_and_symbol_coverage():
     assert df_w["date"].unique(maintain_order=True).to_list() == list(expected_dates)
 
 
+@pytest.mark.parametrize(
+    ("dates", "descending"),
+    [
+        ({"start_date": _PANEL_START, "end_date": _PANEL_END_10}, False),
+        # a negative freq with start_date after end_date yields the dates newest first
+        ({"start_date": _PANEL_END_10, "end_date": _PANEL_START, "freq": "-1D"}, True),
+    ],
+    ids=["ascending", "backwards_freq"],
+)
+def test_panel_is_hinted_sorted_by_date(dates, descending):
+    lf = scan_synthetic_panel(**dates, n_symbols=7, n_features=2, seed=1)
+    assert known_sorted(lf, "date", descending=descending) == POLARS_ELIDES_SORTED_SORTS
+    assert not known_sorted(lf, "date", descending=not descending)
+    df = lf.collect()
+    assert df["date"].n_unique() > 1
+    for engine in ("in-memory", "streaming"):
+        assert lf.filter(pl.col("x0") > 0).collect(engine=engine)["date"].is_sorted(descending=descending)
+    # with a hint in the wrong direction, Polars would skip this sort and return the dates newest first
+    assert_frame_equal(lf.sort("date", maintain_order=True).collect(), df.sort("date", maintain_order=True))
+
+
 def test_panel_streaming_group_by():
-    lf = scan_synthetic_panel(start_date=_PANEL_START, end_date=_PANEL_END_MONTH, n_symbols=10, n_features=3, seed=7).set_sorted("date")
+    lf = scan_synthetic_panel(start_date=_PANEL_START, end_date=_PANEL_END_MONTH, n_symbols=10, n_features=3, seed=7)
     counts = lf.group_by("date", maintain_order=True).agg(pl.len().alias("n")).collect(engine="streaming")
     assert (counts["n"] == 10).all()
 

@@ -230,7 +230,7 @@ def scan_synthetic_regression(
 
     Note: With no pushdowns, the source generates ``n_samples`` rows. When a ``.head(k)`` is pushed down as ``n_rows``, it stops after ``k`` rows.
 
-    Chunked mode: when ``chunk_key`` and ``n_chunks`` are provided, the source emits a monotonic non-decreasing ``Int64`` column with values ``0, 1, ..., n_chunks - 1``. Chunks are contiguous and rows are yielded in chunk-key order; each yielded ``pl.DataFrame`` contains rows from exactly one chunk key. This lets a downstream ``.set_sorted(chunk_key).group_by(chunk_key)`` finalize each group as the source walks past it (with ``POLARS_FORCE_SORTED_GROUP_BY=1``), keeping peak memory to one chunk. Rows are split as evenly as possible: the first ``n_samples % n_chunks`` chunks get ``ceil(n_samples/n_chunks)`` rows, the rest get ``floor(n_samples/n_chunks)`` rows. The single global ``betas`` is used for every row regardless of chunk.
+    Chunked mode: when ``chunk_key`` and ``n_chunks`` are provided, the source emits a monotonic non-decreasing ``Int64`` column with values ``0, 1, ..., n_chunks - 1``. Chunks are contiguous and rows are yielded in chunk-key order; each yielded ``pl.DataFrame`` contains rows from exactly one chunk key. The frame is marked sorted by ``chunk_key``, so Polars skips a later sort on it and a downstream ``group_by(chunk_key)`` can finalize each group as the source walks past it (with ``POLARS_FORCE_SORTED_GROUP_BY=1``), keeping peak memory to one chunk. Rows are split as evenly as possible: the first ``n_samples % n_chunks`` chunks get ``ceil(n_samples/n_chunks)`` rows, the rest get ``floor(n_samples/n_chunks)`` rows. The single global ``betas`` is used for every row regardless of chunk.
 
     Args:
         n_samples: Total number of rows to generate. Must be >= 0.
@@ -301,7 +301,7 @@ def scan_synthetic_regression(
 
         extras_schema = {}
 
-    return _register_source(
+    lf = _register_source(
         n_samples=n_samples,
         n_features=n_features,
         n_responses=n_responses,
@@ -319,6 +319,7 @@ def scan_synthetic_regression(
         explain_name="scan_synthetic_regression",
         explain_detail=_explain_detail_or_facts(description, n_samples=n_samples, n_features=n_features, n_responses=n_responses, seed=seed),
     )
+    return lf if chunk_key is None else lf.set_sorted(chunk_key)
 
 
 def scan_synthetic_panel(
@@ -343,7 +344,7 @@ def scan_synthetic_panel(
     description: str | None = None,
 ) -> pl.LazyFrame:
     """
-    A lazy source of synthetic panel data on a ``(date, symbol)`` grid. This generator draws independent per-row noise, uses ``x_i``/``y_i`` column names, and treats weights as a WLS variance model. Rows are yielded date-by-date so ``.set_sorted("date").group_by("date")`` streams cleanly under ``engine="streaming"``.
+    A lazy source of synthetic panel data on a ``(date, symbol)`` grid. This generator draws independent per-row noise, uses ``x_i``/``y_i`` column names, and treats weights as a WLS variance model. Rows are yielded date-by-date and the frame is marked sorted by ``date``, so Polars skips a later sort on it and ``group_by("date")`` streams cleanly under ``engine="streaming"``.
 
     Emits one row per ``(date, symbol)`` pair for each date in ``pd.bdate_range(start_date, end_date + 1 day, freq=freq, inclusive="left")``.
 
@@ -490,7 +491,7 @@ def scan_synthetic_panel(
     if group_by is not None:
         extras_schema[group_name] = pl.Series(group_values_arr).dtype
 
-    return _register_source(
+    lf = _register_source(
         n_samples=n_symbols * n_dates,
         n_features=n_features,
         n_responses=n_responses,
@@ -508,3 +509,6 @@ def scan_synthetic_panel(
         explain_name="scan_synthetic_panel",
         explain_detail=_explain_detail_or_facts(description, start_date=start_date, end_date=end_date, freq=freq, n_symbols=n_symbols, seed=seed),
     )
+    
+    # A negative freq with start_date > end_date yields the dates newest first.
+    return lf.set_sorted("date", descending=not date_idx.is_monotonic_increasing)
