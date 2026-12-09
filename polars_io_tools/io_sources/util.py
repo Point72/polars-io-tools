@@ -17,7 +17,7 @@ import polars as pl
 import portion
 from packaging import version
 
-from .._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_GE_2, POLARS_HAS_COLLECT_BATCHES, POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
+from .._compat import POLARS_GE_2, POLARS_HAS_COLLECT_BATCHES, POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
 
 log = logging.getLogger(__name__)
 
@@ -591,32 +591,6 @@ def _explain_detail_or_facts(description: str | None, **facts: Any) -> str | Non
         return description
     shown = [f"{key}={_format_fact(value)}" for key, value in facts.items() if value is not None and value != [] and value != ()]
     return "; ".join(shown) or None
-
-
-def _known_sorted(lf: pl.LazyFrame, columns: Sequence[str]) -> bool:
-    if not POLARS_ELIDES_SORTED_SORTS:
-        return False
-    try:
-        return lf.sort(list(columns)).explain() == lf.explain()
-    except pl.exceptions.PolarsError:
-        return False
-
-
-def _known_sort_columns(lf: pl.LazyFrame) -> list[str]:
-    if not POLARS_ELIDES_SORTED_SORTS:
-        return []
-    try:
-        names = lf.collect_schema().names()
-        lines = [line for line in lf.explain().splitlines() if "hint.sorted(" in line or "SORT BY [" in line]
-    except pl.exceptions.PolarsError:
-        return []
-    for line in lines:
-        found = sorted((line.find(marker), name) for name in names for marker in (f"'{name}':", f'col("{name}")') if marker in line)
-        columns = list(dict.fromkeys(name for _, name in found))
-        for end in range(len(columns), 0, -1):
-            if _known_sorted(lf, columns[:end]):
-                return columns[:end]
-    return []
 
 
 def _limit_before_filter(io_source):

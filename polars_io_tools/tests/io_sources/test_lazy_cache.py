@@ -23,7 +23,8 @@ from polars.testing import assert_frame_equal
 import polars_io_tools.io_sources  # noqa: F401
 from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS
 from polars_io_tools.io_sources import util
-from polars_io_tools.io_sources.util import _exclusion_from_frame, _known_sorted, register_io_source_with_is_pure
+from polars_io_tools.io_sources.sortedness import known_sorted
+from polars_io_tools.io_sources.util import _exclusion_from_frame, register_io_source_with_is_pure
 from polars_io_tools.tests.helpers.assertions import failure_note
 from polars_io_tools.tests.helpers.cases import HOUR_US, NEW_YORK_FIRST_0130_US, as_params
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
@@ -948,4 +949,4 @@ def test_cache_output_is_hinted_sorted_by_order_by_only_without_partitions(parti
     out = cached.filter(pl.col("v") > 0).collect()
     if not partition_cols:
         assert_frame_equal(out, out.sort("j", "k"))
-    assert _known_sorted(cached, ["j", "k"]) == (known and POLARS_ELIDES_SORTED_SORTS)
+    assert known_sorted(cached, ["j", "k"]) == (known and POLARS_ELIDES_SORTED_SORTS)

@@ -3,7 +3,8 @@ from collections.abc import Iterator
 
 import polars as pl
 
-from .util import _known_sort_columns, collect_lf_in_io_source, register_io_source_with_is_pure
+from .sortedness import _known_sort_order
+from .util import collect_lf_in_io_source, register_io_source_with_is_pure
 
 log = logging.getLogger(__name__)
 
@@ -21,8 +22,8 @@ def debug(
     """
     A very simple pass-through lazy frame source to help with debugging experimentation of polars io sources and lazy frame behavior.
 
-    If Polars already knows the input is sorted, the output is marked sorted by the same columns, so adding ``debug`` does
-    not add a sort to the rest of the plan.
+    If Polars knows the input is sorted, the output is marked sorted the same way, so ``debug`` does not add a sort to
+    the plan.
 
     Args:
         self: The input data frame to cache columns of.
@@ -62,5 +63,5 @@ def debug(
 
     # TODO: Turn on validate_schema when this is solved: https://github.com/pola-rs/polars/issues/22110
     lf = register_io_source_with_is_pure(source_generator, schema=schema, is_pure=is_pure, validate_schema=False, explain_detail=description)
-    sorted_by = _known_sort_columns(self)
-    return lf.set_sorted(sorted_by) if sorted_by else lf
+    sorted_by, order = _known_sort_order(self)
+    return lf.set_sorted(sorted_by, descending=order.descending, nulls_last=order.nulls_last) if sorted_by else lf

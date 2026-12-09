@@ -511,3 +511,25 @@ with disable_optimizations():
 Context manager that replaces `piot` optimizations with their plain-Polars equivalents,
 so `LazyFrame.explain()` produces a readable plan and results can be compared with and
 without optimization.
+
+### `known_sorted`
+
+```python
+known_sorted(lf, by, *more_by, descending=False, nulls_last=False) -> bool
+```
+
+Return `True` if Polars already knows `lf` is sorted by the given columns, e.g. after
+`set_sorted` or a `sort`. Reads the plan without running it. A frame sorted by
+`["t", "id"]` is also known to be sorted by `"t"`. `False` only means Polars does not know;
+it is always `False` before Polars 1.40.0 and behind an IO source.
+
+### `known_sortedness`
+
+```python
+known_sortedness(lf, by, *more_by) -> Sortedness | None
+```
+
+Return the direction and null placement Polars knows `lf` is sorted with on the given
+columns, as a `Sortedness(descending, nulls_last)` that `set_sorted` accepts, or `None` if
+it does not know. Raises instead of returning `None` when it cannot answer, e.g. before
+Polars 1.40.0.

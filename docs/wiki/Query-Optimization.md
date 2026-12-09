@@ -317,6 +317,31 @@ lf.piot.with_columns_topo([
 ])
 ```
 
+## Keep a known sort order through a custom source
+
+From Polars 1.40.0, a frame Polars knows is sorted (e.g. after `set_sorted`) skips a later
+`sort` on the same key. A custom IO source hides that order from Polars, even if the source
+keeps it. `known_sorted` checks the input's plan so you can carry the hint over:
+
+```python
+from polars_io_tools import known_sorted
+
+out = my_order_preserving_source(lf)
+if known_sorted(lf, "t"):
+    out = out.set_sorted("t")
+```
+
+A wrong `set_sorted` hint silently gives wrong results, so only add it when the source
+really keeps the order. To find which direction Polars knows, use `known_sortedness`:
+
+```python
+from polars_io_tools import known_sortedness
+
+known = known_sortedness(lf, "t")  # e.g. Sortedness(descending=[True], nulls_last=[False])
+if known is not None:
+    out = out.set_sorted("t", **known._asdict())
+```
+
 ## See also
 
 - [Distributed Execution](Distributed-Execution) — scale these queries across Ray.

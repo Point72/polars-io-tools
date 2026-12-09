@@ -19,7 +19,7 @@ from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_COLLE
 from polars_io_tools.io_sources.base import BinaryExprNode, ColumnNode, FunctionNode, LiteralNode, get_literal_value, get_parsed_expr
 from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
 from polars_io_tools.io_sources.join import filtered_join_asof
-from polars_io_tools.io_sources.util import _known_sorted
+from polars_io_tools.io_sources.sortedness import known_sorted
 from polars_io_tools.testing import io_source_assert
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars
 from polars_io_tools.tests.helpers.cases import as_params
@@ -825,4 +825,4 @@ def test_join_between_output_is_hinted_sorted(how, by):
     result = join_between(left.lazy(), right.lazy(), left_on="t", right_on_start="s", right_on_end="e", by=by, how=how)
     out = result.collect()
     assert_frame_equal(out, out.sort(keys))
-    assert _known_sorted(result, keys) == POLARS_ELIDES_SORTED_SORTS
+    assert known_sorted(result, keys) == POLARS_ELIDES_SORTED_SORTS
