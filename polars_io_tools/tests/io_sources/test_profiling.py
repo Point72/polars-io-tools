@@ -30,7 +30,7 @@ from polars_io_tools import (
     scan_synthetic_panel,
     scan_synthetic_regression,
 )
-from polars_io_tools._compat import POLARS_GE_2, POLARS_PUSHES_ASOF_FILTERS
+from polars_io_tools._compat import POLARS_GE_2, POLARS_HAS_LAZYFRAME_RESOLVER, POLARS_PUSHES_ASOF_FILTERS
 from polars_io_tools.io_sources import lazy_ray
 from polars_io_tools.io_sources.join import filtered_join, filtered_join_asof
 from polars_io_tools.io_sources.lazy_narwhals_reader import scan_narwhals
@@ -650,6 +650,7 @@ class CompositeLabelCase:
     explain_name: str
     explain_detail: str
     marks: tuple = ()
+    resolver: bool = False
 
 
 COMPOSITE_LABELS = [
@@ -678,6 +679,7 @@ COMPOSITE_LABELS = [
         "ts_with_columns",
         build=lambda: ts_with_columns(_LEFT, pl.col("v").cum_sum(), index_col="date", linked_cols=["id"], lookback=timedelta(days=3)),
         explain_name="ts_with_columns",
+        resolver=True,
         explain_detail="index_col=date; linked_cols=id; lookback=3d",
     ),
     CompositeLabelCase(
@@ -687,18 +689,21 @@ COMPOSITE_LABELS = [
             lambda sources: sources["left"].join(sources["right"], on="date"),
         ),
         explain_name="pushdown_combine",
+        resolver=True,
         explain_detail="sources=left(date, id), right(date)",
     ),
     CompositeLabelCase(
         "pushdown_pivot",
         build=lambda: pushdown_pivot(_LEFT, "id", [1], index="date", values="v"),
         explain_name="pushdown_pivot",
+        resolver=True,
         explain_detail="on=id; index=date; values=v",
     ),
     CompositeLabelCase(
         "pushdown_unpivot",
         build=lambda: pushdown_unpivot(_LEFT, index="date", on=["v"], description="v by date"),
         explain_name="pushdown_unpivot",
+        resolver=True,
         explain_detail="v by date",
     ),
     CompositeLabelCase(
@@ -779,11 +784,14 @@ def test_composite_sources_register_their_name_and_static_facts(monkeypatch, tmp
     monkeypatch.setattr("polars.io.plugins.register_io_source", fake_register)
     util._register_io_source_supports_explain_labels.cache_clear()
     try:
-        case.build()
+        lf = case.build()
     finally:
         util._register_io_source_supports_explain_labels.cache_clear()
 
-    assert captured == {"explain_name": case.explain_name, "explain_detail": case.explain_detail}
+    if case.resolver and POLARS_HAS_LAZYFRAME_RESOLVER:
+        assert f"RESOLVER[name: {case.explain_name}," in lf.explain()
+    else:
+        assert captured == {"explain_name": case.explain_name, "explain_detail": case.explain_detail}
 
 
 @pytest.mark.parametrize(

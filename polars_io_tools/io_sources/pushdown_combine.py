@@ -42,7 +42,7 @@ from typing import Any
 import polars as pl
 import portion
 
-from .._compat import POLARS_PANICS_ON_MIXED_TEMPORAL_BETWEEN
+from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER, POLARS_PANICS_ON_MIXED_TEMPORAL_BETWEEN
 from .base import BaseExprNode, CastNode, FunctionNode, LiteralNode, get_parsed_expr
 from .enum import BooleanFunctionType
 from .range_visitor import (
@@ -56,7 +56,14 @@ from .range_visitor import (
 )
 from .restrict_visitor import restrict_expr_to_columns
 from .set_visitor import convert_expr_to_valid_values
-from .util import _explain_detail_or_facts, _is_in_collection, _membership_supported, collect_lf_in_io_source, register_io_source_with_is_pure
+from .util import (
+    _explain_detail_or_facts,
+    _is_in_collection,
+    _membership_supported,
+    _register_plan,
+    collect_lf_in_io_source,
+    register_io_source_with_is_pure,
+)
 
 __all__ = ("FilterSpec", "IntervalFilterSpec", "pushdown_combine")
 
@@ -928,9 +935,9 @@ def pushdown_combine(
 
         log_explain (bool, default False): If True, logs the query plans for debugging purposes.
 
-        description (str | None, default None): Optional free-form description of this source instance, shown by
-            ``explain()`` on polars 2 and attached to its OpenTelemetry span (``explain_detail``). Defaults to the
-            columns each source has a FilterSpec for.
+        description (str | None, default None): Optional free-form description of this source instance, attached to
+            its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to the columns each source has a FilterSpec
+            for. On polars 2 ``explain()`` shows the whole plan behind the source instead, and this is not used.
 
     Returns:
         pl.LazyFrame: A LazyFrame that, when filtered and collected, will:
@@ -1105,12 +1112,7 @@ def _pushdown_combine(
     all_output_cols = tuple(sorted(output_col_set))
     same_rows = _same_rows(sources)
 
-    def source_generator(
-        with_columns: list[str] | None,
-        predicate: pl.Expr | None,
-        n_rows: int | None,
-        batch_size: int | None,
-    ) -> Iterator[pl.DataFrame]:
+    def _filter_sources(predicate: pl.Expr | None) -> dict[str, pl.LazyFrame]:
         # Parse predicate to extract filter information
         parsed_predicate = get_parsed_expr(predicate) if predicate is not None else None
 
@@ -1316,8 +1318,22 @@ def _pushdown_combine(
 
             filtered_sources[source_name] = filtered_lf
 
+        return filtered_sources
+
+    def build(predicate: pl.Expr | None, columns: list[str] | None) -> pl.LazyFrame:
+        result_lf = _call_combine(combine, _filter_sources(predicate), combine_kwargs, sources_as_kwargs)
+        if log_explain:
+            log.debug(f"Combined LazyFrame plan:\n{result_lf.explain()}")
+        return result_lf
+
+    def source_generator(
+        with_columns: list[str] | None,
+        predicate: pl.Expr | None,
+        n_rows: int | None,
+        batch_size: int | None,
+    ) -> Iterator[pl.DataFrame]:
         # Call user's combine function with filtered sources and any kwargs
-        result_lf = _call_combine(combine, filtered_sources, combine_kwargs, sources_as_kwargs)
+        result_lf = _call_combine(combine, _filter_sources(predicate), combine_kwargs, sources_as_kwargs)
 
         if log_explain:
             log.debug(f"Combined LazyFrame plan before final filter:\n{result_lf.explain()}")
@@ -1357,6 +1373,8 @@ def _pushdown_combine(
             err_msg = f"Failed during collection in pushdown_combine.\nPolars plan:\n{result_lf.explain()}\nError: {e.__class__.__name__}: {e}"
             raise RuntimeError(err_msg) from e
 
+    if POLARS_HAS_LAZYFRAME_RESOLVER:
+        return _register_plan(build, output_schema, explain_name)
     spec_columns = [f"{name}({', '.join(specs)})" for name, (_, specs) in sources.items()]
     detail = _explain_detail_or_facts(description, sources=spec_columns)
     return register_io_source_with_is_pure(source_generator, schema=output_schema, explain_name=explain_name, explain_detail=detail)

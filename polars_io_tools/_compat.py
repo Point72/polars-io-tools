@@ -28,6 +28,10 @@ POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN = version.parse(pl.__version__) >= ve
 # known_sorted and known_sortedness need this version.
 POLARS_ELIDES_SORTED_SORTS = version.parse(pl.__version__) >= version.parse("1.40.0")
 
+# Polars 2.0.0 added LazyFrameResolver, which returns a LazyFrame that polars inlines and optimizes in place of a Python
+# IO source, so the plan behind pushdown_combine, ts_with_columns, pushdown_pivot and pushdown_unpivot shows in explain().
+POLARS_HAS_LAZYFRAME_RESOLVER = version.parse(pl.__version__) >= version.parse("2.0.0")
+
 # Polars 2.1.0 pushes a filter on the on column of a join_asof to the right frame, widened by the tolerance and strategy,
 # which is what filtered_join_asof does. It also widens string and integer tolerances, and pushes a one-sided bound when
 # there is no tolerance.
