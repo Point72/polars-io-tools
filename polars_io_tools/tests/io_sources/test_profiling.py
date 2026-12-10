@@ -642,7 +642,11 @@ def _execute_on_ray_without_a_cluster():
 
 @dataclass(frozen=True)
 class CompositeLabelCase:
-    """A source, built in an empty working directory, and the ``explain_name`` and ``explain_detail`` it registers."""
+    """A source, built in an empty working directory, and the ``explain_name`` and ``explain_detail`` it registers.
+
+    From polars 2.1 a ``resolver`` source shows its name in ``explain()`` instead. A ``hybrid`` one also registers the
+    source it returns until its data is cached.
+    """
 
     id: str
     _: KW_ONLY
@@ -651,6 +655,7 @@ class CompositeLabelCase:
     explain_detail: str
     marks: tuple = ()
     resolver: bool = False
+    hybrid: bool = False
 
 
 COMPOSITE_LABELS = [
@@ -710,12 +715,15 @@ COMPOSITE_LABELS = [
         "concat_named",
         build=lambda: concat_named({("p",): _LEFT, ("q",): _LEFT}, ["name"]),
         explain_name="concat_named",
+        resolver=True,
         explain_detail="identifier_cols=name; frames=2",
     ),
     CompositeLabelCase(
         "cache",
         build=lambda: _LEFT.piot.cache(order_by="id", partition_cols=("date",)),
         explain_name="cache",
+        resolver=True,
+        hybrid=True,
         explain_detail="order_by=id; partition_cols=date; cache_mode=cache",
     ),
     CompositeLabelCase(
@@ -734,6 +742,8 @@ COMPOSITE_LABELS = [
         "cache_memory",
         build=lambda: cache_memory(_LEFT, schema=_LEFT.collect_schema(), partition_cols="date"),
         explain_name="cache_memory",
+        resolver=True,
+        hybrid=True,
         explain_detail="partition_cols=date",
     ),
     CompositeLabelCase(
@@ -779,7 +789,7 @@ def test_composite_sources_register_their_name_and_static_facts(monkeypatch, tmp
 
     def fake_register(io_source, *, schema, explain_name=None, explain_detail=None, **kwargs):
         captured.update(explain_name=explain_name, explain_detail=explain_detail)
-        return pl.LazyFrame()
+        return pl.LazyFrame(schema=schema() if callable(schema) else schema)
 
     monkeypatch.setattr("polars.io.plugins.register_io_source", fake_register)
     util._register_io_source_supports_explain_labels.cache_clear()
@@ -788,9 +798,10 @@ def test_composite_sources_register_their_name_and_static_facts(monkeypatch, tmp
     finally:
         util._register_io_source_supports_explain_labels.cache_clear()
 
-    if case.resolver and POLARS_HAS_LAZYFRAME_RESOLVER:
+    resolved = case.resolver and POLARS_HAS_LAZYFRAME_RESOLVER
+    if resolved:
         assert f"RESOLVER[name: {case.explain_name}," in lf.explain()
-    else:
+    if case.hybrid or not resolved:
         assert captured == {"explain_name": case.explain_name, "explain_detail": case.explain_detail}
 
 

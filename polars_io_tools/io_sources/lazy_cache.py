@@ -1,11 +1,13 @@
 import hashlib
 import logging
 import threading
+import uuid
 from collections.abc import Iterator, MutableMapping, Sequence
 from typing import Any, Literal, NamedTuple
 
 import polars as pl
 
+from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER
 from .dnf_visitor import _is_contradiction
 from .restrict_visitor import restrict_expr_to_columns
 from .util import (
@@ -14,6 +16,7 @@ from .util import (
     _exclusion_from_frame,
     _explain_detail_or_facts,
     _lossy_python_key,
+    _register_plan,
     _repeated_grouping as _shared_repeated_grouping,
     partition_exclusion_predicate,
     partition_key as _partition_key,
@@ -67,6 +70,11 @@ def _cache_lock() -> threading.Lock:
     function (referenced by name) rather than the lock object itself.
     """
     return _CACHE_LOCK
+
+
+def _fresh_version() -> str:
+    """A version key no earlier resolve has, so that polars looks the request up in the cache on every collect."""
+    return uuid.uuid4().hex
 
 
 def _df_key(
@@ -170,6 +178,9 @@ def cache(
           i.e. `df.piot.cache(order_by="id").select(expr_1).piot.cache(order_by="id")` will have a different cache from `df.select(expr_1).piot.cache(order_by="id")`,
           even though they return the same result.
         - Turn on debug level logging for more info about the cache hits and misses.
+        - From polars 2.1, a query whose columns and partitions are all cached reads them from memory without a Python
+          scan or its OpenTelemetry span, and ``explain()`` shows the cached data. The cache is looked up again on
+          every ``collect()`` and ``explain()``; for a persistent cache, that reads the cached columns.
 
     Examples:
         Simple usage example:
@@ -240,18 +251,10 @@ def cache(
     if log_explain:
         log.debug(str(self.explain()))
 
-    def source_generator(
-        with_columns: list[str] | None,
-        predicate: pl.Expr | None,
-        n_rows: int | None,
-        batch_size: int | None,
-    ) -> Iterator[pl.DataFrame]:
-        """A generator that returns a dataframe from the cache."""
-        # Columns the caller actually wants back.
-        if with_columns is None:
-            return_columns = list(schema)
-        else:
-            return_columns = with_columns
+    def find_cached(
+        return_columns: list[str], predicate: pl.Expr | None
+    ) -> tuple[dict[_PartitionKey, dict[str, pl.Series]], dict[_PartitionKey | None, pl.LazyFrame]]:
+        """The cached columns of the partitions ``predicate`` may need, and the frames to collect for the rest."""
         # Columns to look up and fill in the cache. When column_granularity is False we collect
         # and store the whole schema on any miss (under the existing per-column keys), so a
         # partition's first touch pulls every column and later selects are pure hits.
@@ -317,9 +320,7 @@ def cache(
 
         for partition_key, partition_data in data.items():
             cols_to_collect = [c for c in columns_to_select if c not in partition_data]
-            # If we have no columns to collect, then we will receive an empty frame
             if not cols_to_collect:
-                frames_to_collect[partition_key] = pl.LazyFrame()
                 continue
             if partition_cols:
                 expr_list = []
@@ -385,6 +386,31 @@ def cache(
                     else self.select(cols_to_collect).sort(list(order_by))
                 )
 
+        return data, frames_to_collect
+
+    def combine(data: dict[_PartitionKey, dict[str, pl.Series]], return_columns: list[str], predicate: pl.Expr | None) -> pl.DataFrame:
+        """The requested columns of every partition in ``data``, filtered by ``predicate``."""
+        out_schema = {col: schema[col] for col in return_columns}
+        frames = []
+        for col_values in data.values():
+            # We might have pulled in more columns than requested for populating the cache,
+            # We need to filter them out appropriately.
+            df = pl.DataFrame(col_values, schema_overrides=out_schema).select(return_columns)
+            if predicate is not None:
+                df = df.filter(predicate)
+            frames.append(df)
+        return pl.concat(frames, how="vertical") if frames else pl.DataFrame(schema=out_schema)
+
+    def source_generator(
+        with_columns: list[str] | None,
+        predicate: pl.Expr | None,
+        n_rows: int | None,
+        batch_size: int | None,
+    ) -> Iterator[pl.DataFrame]:
+        """A generator that returns a dataframe from the cache."""
+        return_columns = list(schema) if with_columns is None else with_columns
+        data, frames_to_collect = find_cached(return_columns, predicate)
+
         # Collect all the frames together in a single call for efficiency
         if frames_to_collect:
             try:
@@ -423,23 +449,7 @@ def cache(
                         cache[cache_key] = frame[col]
                         data.setdefault(partition_key, {})[col] = frame[col]
 
-        # Return the data as a dataframe
-        out_schema = {col: schema[col] for col in return_columns}
-        frames = []
-        for partition_key, col_values in data.items():
-            # We might have pulled in more columns than requested for populating the cache,
-            # We need to filter them out appropriately.
-            df = pl.DataFrame(col_values, schema_overrides=out_schema).select(return_columns)
-            if predicate is not None:
-                df = df.filter(predicate)
-            frames.append(df)
-
-        if frames:
-            df = pl.concat(frames, how="vertical")
-        else:
-            df = pl.DataFrame(schema=out_schema)
-
-        # Apply n_rows
+        df = combine(data, return_columns, predicate)
         df = df.head(n_rows) if n_rows is not None else df
         # Apply batch_size
         if batch_size is None:
@@ -449,4 +459,16 @@ def cache(
 
     detail = _explain_detail_or_facts(description, order_by=order_by, partition_cols=partition_cols, cache_mode=cache_mode)
     lf = register_io_source_with_is_pure(source_generator, schema=schema, validate_schema=True, explain_detail=detail)
+    if POLARS_HAS_LAZYFRAME_RESOLVER:
+        source = lf
+
+        def build(predicate: pl.Expr | None, columns: list[str] | None) -> pl.LazyFrame:
+            if cache_mode == "cache":
+                return_columns = list(schema) if columns is None else columns
+                data, frames_to_collect = find_cached(return_columns, predicate)
+                if not frames_to_collect:
+                    return combine(data, return_columns, None).lazy()
+            return source
+
+        lf = _register_plan(build, lambda: schema, "cache", version=_fresh_version, cse_token=object())
     return lf if partition_cols else lf.set_sorted(list(order_by))

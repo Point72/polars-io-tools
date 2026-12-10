@@ -16,8 +16,9 @@ import pytest
 from polars.exceptions import ColumnNotFoundError, SchemaError
 from polars.testing import assert_frame_equal
 
-from polars_io_tools._compat import POLARS_GE_2
+from polars_io_tools._compat import POLARS_GE_2, POLARS_HAS_LAZYFRAME_RESOLVER
 from polars_io_tools.io_sources.util import (
+    _register_plan,
     _resolve_endpoint_hostname,
     _storage_options_for,
     extract_description_block,
@@ -1172,3 +1173,55 @@ class TestWithColumnsTopoPickle:
         expected = lf.collect()
         result = lf_unpickled.collect()
         assert_frame_equal(result, expected)
+
+
+_RESOLVED = pl.DataFrame({"t": [1, 2, 3, 4], "x": [5, 6, 7, 8]})
+_NEEDS_RESOLVER = pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="_PlanResolver is used from polars 2.1")
+
+
+def _recorded_plan(builds: list, reads: list, **kwargs) -> pl.LazyFrame:
+    """A resolver plan over ``_RESOLVED`` that records each build and each read of its source."""
+
+    def build(predicate, columns):
+        builds.append((predicate, columns))
+        return io_source_assert(_RESOLVED, reads.append)
+
+    return _register_plan(build, lambda: _RESOLVED.schema, "pushdown_combine", **kwargs)
+
+
+@_NEEDS_RESOLVER
+def test_plan_resolver_reuses_its_plan_until_the_version_changes():
+    builds, reads, version = [], [], ["1"]
+    lf = _recorded_plan(builds, reads, version=lambda: version[0])
+    for _ in range(2):
+        assert_frame_equal(lf.collect(), _RESOLVED)
+    assert (len(builds), len(reads)) == (1, 2)
+    version[0] = "2"
+    assert_frame_equal(lf.collect(), _RESOLVED)
+    assert (len(builds), len(reads)) == (2, 3)
+
+
+@_NEEDS_RESOLVER
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("shared", [True, False], ids=["one_cse_token", "no_cse_token"])
+def test_plan_resolver_shares_one_read_between_references_with_the_same_cse_token(engine, shared):
+    builds, reads = [], []
+    token = object() if shared else None
+    left, right = _recorded_plan(builds, reads, cse_token=token), _recorded_plan(builds, reads, cse_token=token)
+    out = left.join(right, on="t", suffix="_r").collect(engine=engine)
+    assert_frame_equal(out, _RESOLVED.join(_RESOLVED, on="t", suffix="_r"), check_row_order=False)
+    assert len(reads) == (1 if shared else 2)
+
+
+@_NEEDS_RESOLVER
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(lambda lf: lf.head(2).filter(pl.col("x") > 5), id="head_then_filter"),
+        pytest.param(lambda lf: lf.filter(pl.col("x") > 5).head(2), id="filter_then_head"),
+        pytest.param(lambda lf: lf.slice(1, 2).filter(pl.col("x") > 6), id="slice_then_filter"),
+    ],
+)
+def test_plan_resolver_applies_the_limit_after_the_filters_polars_passes(query):
+    lf = _register_plan(lambda predicate, columns: _RESOLVED.lazy(), lambda: _RESOLVED.schema, "pushdown_combine")
+    assert_frame_equal(query(lf).collect(), query(_RESOLVED.lazy()).collect())

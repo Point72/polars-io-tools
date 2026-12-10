@@ -21,7 +21,7 @@ from hypothesis import example, given, strategies as st
 from polars.testing import assert_frame_equal
 
 import polars_io_tools.io_sources  # noqa: F401
-from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_LAZYFRAME_RESOLVER
 from polars_io_tools.io_sources import util
 from polars_io_tools.io_sources.sortedness import known_sorted
 from polars_io_tools.io_sources.util import _exclusion_from_frame, register_io_source_with_is_pure
@@ -950,3 +950,47 @@ def test_cache_output_is_hinted_sorted_by_order_by_only_without_partitions(parti
     if not partition_cols:
         assert_frame_equal(out, out.sort("j", "k"))
     assert known_sorted(cached, ["j", "k"]) == (known and POLARS_ELIDES_SORTED_SORTS)
+
+
+_NEEDS_RESOLVER = pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="cache is a resolver from polars 2.1")
+
+
+@_NEEDS_RESOLVER
+def test_explain_reads_nothing_and_shows_cached_columns(source, tracked_frame):
+    lf = tracked_frame.piot.cache({}, order_by="x")
+    assert "PYTHON[cache] SCAN" in lf.select("x2").explain()
+    assert not source.calls
+    lf.select("x2").collect()
+    plan = lf.select("x2").explain()
+    assert plan.startswith("RESOLVER[name: cache,")
+    assert "PYTHON" not in plan
+    assert "PYTHON[cache] SCAN" in lf.select("y2").explain()
+    assert_frame_equal(lf.select("x2").collect(), source.data.select("x2"))
+    assert len(source.calls) == 1
+
+
+@_NEEDS_RESOLVER
+def test_clearing_the_cache_reads_the_source_again(source, tracked_frame):
+    cache = {}
+    lf = tracked_frame.piot.cache(cache, order_by="x")
+    lf.select("x2").collect()
+    cache.clear()
+    assert_frame_equal(lf.select("x2").collect(), source.data.select("x2"))
+    assert len(source.calls) == 2
+
+
+@_NEEDS_RESOLVER
+def test_rebuild_reads_the_source_on_every_collect(source, tracked_frame):
+    lf = tracked_frame.piot.cache({}, order_by="x", cache_mode="rebuild")
+    for _ in range(2):
+        assert_frame_equal(lf.select("x2").collect(), source.data.select("x2"))
+    assert len(source.calls) == 2
+
+
+@_NEEDS_RESOLVER
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_references_to_one_cache_share_a_read_on_a_miss(source, tracked_frame, engine):
+    lf = tracked_frame.piot.cache({}, order_by="x")
+    out = pl.concat([lf.select("x2"), lf.select("x2")]).collect(engine=engine)
+    assert out.height == 2 * source.data.height
+    assert len(source.calls) == 1
