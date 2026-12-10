@@ -135,7 +135,9 @@ def cache(
             columns share one row order and stay aligned when recombined. ``partition_cols`` is not a
             substitute: a partition normally holds many rows, so ``order_by`` must be unique *within*
             each partition. Uniqueness is verified (see ``validate``). Output rows are returned
-            sorted by ``order_by`` (within each partition when ``partition_cols`` is set).
+            sorted by ``order_by`` (within each partition when ``partition_cols`` is set). Without
+            ``partition_cols`` the frame is also marked sorted by ``order_by``, so Polars skips a
+            later sort on those columns.
         partition_cols: An optional set of columns to partition the cache by. It is recommended that queries to the underlying frame for the partition cols are fast,
             i.e. they correspond to the parquet partition columns.
         column_granularity: If True (default), each column is cached independently, so selecting a
@@ -446,4 +448,5 @@ def cache(
             yield from df.iter_slices(n_rows=batch_size)
 
     detail = _explain_detail_or_facts(description, order_by=order_by, partition_cols=partition_cols, cache_mode=cache_mode)
-    return register_io_source_with_is_pure(source_generator, schema=schema, validate_schema=True, explain_detail=detail)
+    lf = register_io_source_with_is_pure(source_generator, schema=schema, validate_schema=True, explain_detail=detail)
+    return lf if partition_cols else lf.set_sorted(list(order_by))

@@ -360,6 +360,8 @@ Lazy source of synthetic linear-regression data `Y = X @ B + E` with Gaussian no
 Emits `x0..x{n_features-1}` and `y0..y{n_responses-1}`; with `use_weights=True` a `weight`
 column is added and noise is scaled so a WLS fit recovers `betas`. Row values are
 batch-independent for a fixed `seed`, and predicate/projection/`head` pushdowns apply.
+With `chunk_key` and `n_chunks`, rows are yielded chunk-by-chunk and the frame is marked
+sorted by `chunk_key`, so Polars skips a later sort on it.
 
 ### `scan_synthetic_panel`
 
@@ -373,8 +375,9 @@ scan_synthetic_panel(*, start_date, end_date, freq="1D", n_symbols=1, n_features
 Lazy source of synthetic panel data on a `(date, symbol)` grid, one row per pair over the
 business days in `[start_date, end_date]`. Same regression model as
 `scan_synthetic_regression`, plus optional decorative `categories` and per-group
-coefficients via `group_by=(name, values)`. Rows are yielded date-by-date so
-`.set_sorted("date").group_by("date")` streams cleanly.
+coefficients via `group_by=(name, values)`. Rows are yielded date-by-date and the frame is
+marked sorted by `date`, so Polars skips a later sort on it and `group_by("date")` streams
+cleanly.
 
 ## Writing sinks
 
@@ -511,3 +514,25 @@ with disable_optimizations():
 Context manager that replaces `piot` optimizations with their plain-Polars equivalents,
 so `LazyFrame.explain()` produces a readable plan and results can be compared with and
 without optimization.
+
+### `known_sorted`
+
+```python
+known_sorted(lf, by, *more_by, descending=False, nulls_last=False) -> bool
+```
+
+Return `True` if Polars already knows `lf` is sorted by the given columns, e.g. after
+`set_sorted` or a `sort`. Reads the plan without running it. A frame sorted by
+`["t", "id"]` is also known to be sorted by `"t"`. `False` only means Polars does not know;
+it is always `False` before Polars 1.40.0 and behind an IO source.
+
+### `known_sortedness`
+
+```python
+known_sortedness(lf, by, *more_by) -> Sortedness | None
+```
+
+Return the direction and null placement Polars knows `lf` is sorted with on the given
+columns, as a `Sortedness(descending, nulls_last)` that `set_sorted` accepts, or `None` if
+it does not know. Raises instead of returning `None` when it cannot answer, e.g. before
+Polars 1.40.0.

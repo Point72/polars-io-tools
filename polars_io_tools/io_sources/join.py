@@ -594,7 +594,8 @@ def join_between(
     Returns:
         pl.LazyFrame: Joined LazyFrame with all columns from both tables.
             For ``"left"`` join, right columns are null when no matching range
-            exists.
+            exists. Rows are sorted by ``by`` and then ``left_on``, and the frame is
+            marked sorted, so Polars skips a later sort on those columns.
 
     Notes:
         **Non-overlapping intervals only.** This function returns at most one
@@ -692,4 +693,4 @@ def join_between(
     if how == "inner":
         result = result.filter(valid_match)
 
-    return result
+    return result.set_sorted([*(by_cols or []), left_on])

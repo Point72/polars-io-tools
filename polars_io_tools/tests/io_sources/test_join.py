@@ -15,10 +15,11 @@ import pytest
 from polars.testing import assert_frame_equal
 
 from polars_io_tools import join_between
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES, POLARS_PUSHES_ASOF_FILTERS
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_COLLECT_BATCHES, POLARS_PUSHES_ASOF_FILTERS
 from polars_io_tools.io_sources.base import BinaryExprNode, ColumnNode, FunctionNode, LiteralNode, get_literal_value, get_parsed_expr
 from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
 from polars_io_tools.io_sources.join import filtered_join_asof
+from polars_io_tools.io_sources.sortedness import known_sorted
 from polars_io_tools.testing import io_source_assert
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars
 from polars_io_tools.tests.helpers.cases import as_params
@@ -813,3 +814,15 @@ class TestFilteredJoinPickle:
         expected = left_df.join(right_df, on="id", how="inner")
         result = lf_unpickled.collect()
         assert_frame_equal(result, expected, check_row_order=False)
+
+
+@pytest.mark.parametrize("how", ["inner", "left"])
+@pytest.mark.parametrize("by", [None, "g"], ids=["without_by", "with_by"])
+def test_join_between_output_is_hinted_sorted(how, by):
+    left = pl.DataFrame({"t": [5, None, 1, 9, 3, None, 7, 2], "g": [1, 0, 1, None, 0, 1, 0, 1], "v": range(8)})
+    right = pl.DataFrame({"s": [0, 2, 4, 6, 8, 2], "e": [1, 3, 5, 7, 9, 8], "g": [0, 1, 0, 1, 0, 0], "w": range(6)})
+    keys = ["t"] if by is None else ["g", "t"]
+    result = join_between(left.lazy(), right.lazy(), left_on="t", right_on_start="s", right_on_end="e", by=by, how=how)
+    out = result.collect()
+    assert_frame_equal(out, out.sort(keys))
+    assert known_sorted(result, keys) == POLARS_ELIDES_SORTED_SORTS

@@ -18,6 +18,7 @@ from .partitions import *
 from .pushdown_combine import *
 from .pushdown_pivot import *
 from .pushdown_unpivot import *
+from .sortedness import *
 from .translated_source import *
 from .ts import *
 from .util import *
