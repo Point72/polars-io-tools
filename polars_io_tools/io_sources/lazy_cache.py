@@ -1,7 +1,6 @@
 import hashlib
 import logging
 import threading
-import uuid
 from collections.abc import Iterator, MutableMapping, Sequence
 from typing import Any, Literal, NamedTuple
 
@@ -70,11 +69,6 @@ def _cache_lock() -> threading.Lock:
     function (referenced by name) rather than the lock object itself.
     """
     return _CACHE_LOCK
-
-
-def _fresh_version() -> str:
-    """A version key no earlier resolve has, so that polars looks the request up in the cache on every collect."""
-    return uuid.uuid4().hex
 
 
 def _df_key(
@@ -470,5 +464,5 @@ def cache(
                     return combine(data, return_columns, None).lazy()
             return source
 
-        lf = _register_plan(build, lambda: schema, "cache", version=_fresh_version, cse_token=object())
+        lf = _register_plan(build, lambda: schema, "cache", always_resolve=True, cse_token=object())
     return lf if partition_cols else lf.set_sorted(list(order_by))

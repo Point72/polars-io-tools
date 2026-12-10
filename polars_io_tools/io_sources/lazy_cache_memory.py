@@ -231,7 +231,6 @@ def cache_memory(
     build_error: tuple[str, str] | None = None
     resolved_schema: pl.Schema | None = None
     building = False
-    generation = 0
     schema_lock = threading.Lock()
     build_cond = threading.Condition()
 
@@ -277,7 +276,7 @@ def cache_memory(
         ``data`` holds every partition built so far, so ``source_generator`` re-applies the full
         predicate.
         """
-        nonlocal data, full_built, building, build_error, physical_keys, generation
+        nonlocal data, full_built, building, build_error, physical_keys
         with build_cond:
             while True:
                 if build_error is not None:
@@ -350,7 +349,6 @@ def cache_memory(
                 message = "<exception message unavailable>"
             with build_cond:
                 build_error = (type_name, message)
-                generation += 1
                 building = False
                 build_cond.notify_all()
             raise
@@ -358,7 +356,6 @@ def cache_memory(
         with build_cond:
             physical_keys = physical_keys or bool(physical_cols)
             data = new_data
-            generation += 1
             built_keys.update(new_keys)
             if todo is None:
                 # An unrestricted build materialized every partition; short-circuit later demands.
@@ -432,4 +429,4 @@ def cache_memory(
                 return data.lazy()
         return source
 
-    return _register_plan(build, get_schema, "cache_memory", version=lambda: str(generation), cse_token=object())
+    return _register_plan(build, get_schema, "cache_memory", always_resolve=True, cse_token=object())

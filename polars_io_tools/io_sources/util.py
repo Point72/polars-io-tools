@@ -7,6 +7,7 @@ import math
 import operator
 import os
 import socket
+import uuid
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from datetime import date, datetime, timedelta
 from enum import Enum
@@ -602,12 +603,12 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
             self,
             build: Callable[[pl.Expr | None, list[str] | None], pl.LazyFrame],
             schema: Callable[[], Any],
-            version: Callable[[], str] | None = None,
+            always_resolve: bool = False,
             cse_token: object = None,
         ) -> None:
             self._build = build
             self._schema = schema
-            self._version = version
+            self._always_resolve = always_resolve
             self._cse_token = cse_token
 
         def schema(self) -> Any:
@@ -628,13 +629,10 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
             filter_columns: list[str],
             filter_drop_columns_idx: int | None,
             existing_resolved_version_key: str | None,
-        ) -> tuple[pl.LazyFrame | None, ResolvedLazyFrameProps]:
+        ) -> tuple[pl.LazyFrame, ResolvedLazyFrameProps]:
             predicate = functools.reduce(operator.and_, (f.expr for f in filters)) if filters else None
             columns = None if projection is None else list(dict.fromkeys([*projection, *filter_columns]))
             try:
-                version_key = None if self._version is None else self._version()
-                if version_key is not None and version_key == existing_resolved_version_key:
-                    return None, ResolvedLazyFrameProps(version_key=version_key, applied_filters=range(len(filters)))
                 lf = self._build(predicate, columns)
             except Exception as e:
                 raise pl.exceptions.ComputeError(f"{type(self).__name__} failed: {e.__class__.__name__}: {e}") from e
@@ -644,6 +642,7 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
                 lf = lf.select(columns) if columns else lf.drop("*")
             if limit is not None:
                 lf = lf.head(limit)
+            version_key = uuid.uuid4().hex if self._always_resolve else None
             return lf, ResolvedLazyFrameProps(version_key=version_key, applied_filters=range(len(filters)))
 
     class _PushdownCombineResolver(_PlanResolver):
@@ -667,6 +666,9 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
     class _CacheMemoryResolver(_PlanResolver):
         pass
 
+    class _FilteredJoinResolver(_PlanResolver):
+        pass
+
     _PushdownCombineResolver.__name__ = "pushdown_combine"
     _TsWithColumnsResolver.__name__ = "ts_with_columns"
     _PushdownPivotResolver.__name__ = "pushdown_pivot"
@@ -674,6 +676,7 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
     _ConcatNamedResolver.__name__ = "concat_named"
     _CacheResolver.__name__ = "cache"
     _CacheMemoryResolver.__name__ = "cache_memory"
+    _FilteredJoinResolver.__name__ = "filtered_join"
     _PLAN_RESOLVERS = {
         cls.__name__: cls
         for cls in (
@@ -684,6 +687,7 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
             _ConcatNamedResolver,
             _CacheResolver,
             _CacheMemoryResolver,
+            _FilteredJoinResolver,
         )
     }
 
@@ -693,10 +697,16 @@ def _register_plan(
     schema: Callable[[], Any],
     explain_name: str,
     *,
-    version: Callable[[], str] | None = None,
+    always_resolve: bool = False,
     cse_token: object = None,
 ) -> pl.LazyFrame:
-    return _PLAN_RESOLVERS[explain_name](build, schema, version, cse_token).lazy()
+    """A LazyFrame whose plan is ``build(predicate, columns)`` for each query, shown in ``explain()`` as ``explain_name``.
+
+    Polars reuses the plan for repeated identical queries unless ``always_resolve``, which builds it again on every
+    ``collect()`` and ``explain()`` for features whose plan depends on state that changes. References whose resolvers
+    share a ``cse_token`` are resolved and run once per query.
+    """
+    return _PLAN_RESOLVERS[explain_name](build, schema, always_resolve, cse_token).lazy()
 
 
 def _limit_before_filter(io_source):

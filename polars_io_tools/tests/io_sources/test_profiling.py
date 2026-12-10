@@ -644,8 +644,8 @@ def _execute_on_ray_without_a_cluster():
 class CompositeLabelCase:
     """A source, built in an empty working directory, and the ``explain_name`` and ``explain_detail`` it registers.
 
-    From polars 2.1 a ``resolver`` source shows its name in ``explain()`` instead. A ``hybrid`` one also registers the
-    source it returns until its data is cached.
+    From polars 2.1 a ``resolver`` source shows its name in ``explain()`` instead. A ``hybrid`` one also registers a
+    source of its own under that name and detail.
     """
 
     id: str
@@ -663,12 +663,16 @@ COMPOSITE_LABELS = [
         "filtered_join",
         build=lambda: filtered_join(_LEFT, _RIGHT, left_on="id", right_on="k"),
         explain_name="filtered_join",
+        resolver=True,
+        hybrid=True,
         explain_detail="left_on=id; right_on=k; how=inner",
     ),
     CompositeLabelCase(
         "filtered_join_with_description",
         build=lambda: filtered_join(_LEFT, _RIGHT, on="date", description="trades and quotes"),
         explain_name="filtered_join",
+        resolver=True,
+        hybrid=True,
         explain_detail="trades and quotes",
     ),
     CompositeLabelCase(

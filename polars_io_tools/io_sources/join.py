@@ -6,8 +6,9 @@ from typing import Literal
 import polars as pl
 from packaging import version
 
-from .._compat import POLARS_PUSHES_ASOF_FILTERS
+from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER, POLARS_PUSHES_ASOF_FILTERS
 from .base import get_parsed_expr
+from .lazy_cache_memory import cache_memory
 from .range_visitor import (
     _convert_interval_to_polars_expr,
     _extend_dates_to_full_datetimes,
@@ -18,7 +19,7 @@ from .range_visitor import (
     convert_expr_to_datetime_range,
 )
 from .restrict_visitor import restrict_expr_to_columns
-from .util import _explain_detail_or_facts, collect_lf_in_io_source, register_io_source_with_is_pure
+from .util import _explain_detail_or_facts, _register_plan, collect_lf_in_io_source, register_io_source_with_is_pure
 
 __all__ = ("filtered_join", "filtered_join_asof", "join_between")
 
@@ -61,6 +62,38 @@ def _normalize_join_columns(
     if len(left_list) != len(right_list):
         raise ValueError("left_on and right_on must be the same length")
     return left_list, right_list
+
+
+def _left_columns(left_schema: pl.Schema, with_columns: list[str], left_on: list[str], suffix: str) -> list[str]:
+    """The columns of the left frame a join needs to produce ``with_columns``: those it outputs and its keys.
+
+    A requested suffixed column (e.g. ``quantity_right``) also needs its base column (``quantity``), so that the name
+    still clashes and the suffix still goes to the right side.
+    """
+    needed = {*with_columns, *left_on}
+    needed.update(col[: -len(suffix)] for col in with_columns if col.endswith(suffix))
+    return [col for col in left_schema if col in needed]
+
+
+def _right_key_filter(left_df: pl.DataFrame, left_on: list[str], right_on: list[str]) -> pl.Expr:
+    """A filter keeping the right rows whose key columns each hold a value of the matching key column of ``left_df``."""
+    # TODO: We could make this more precise by using pl.Struct to
+    # combine the different columns. That should theoretically get pushed down, but it's not covered by the parsers.
+    new_filters = []
+    for left_col, right_col in zip(left_on, right_on):
+        left_col_ser = left_df[left_col].drop_nulls().unique()
+        # Polars does not push down ``== Series``, so a single value is compared as a Python scalar when that is lossless.
+        if len(left_col_ser) == 1 and pl.Series([left_col_ser[0]], dtype=left_col_ser.dtype).equals(left_col_ser):
+            new_filters.append(pl.col(right_col) == left_col_ser[0])
+        else:
+            values = _exact_python_list(left_col_ser)
+            if values is not None:
+                # A plain list keeps these values exactly (e.g. integers, strings).
+                new_filters.append(pl.col(right_col).is_in(values))
+            else:
+                # A typed Series: Python values would truncate ns temporals and widen Decimal precision.
+                new_filters.append(pl.col(right_col).is_in(left_col_ser.implode() if _POLARS_IS_IN_IMPLODE else left_col_ser))
+    return pl.all_horizontal(*new_filters) if len(new_filters) > 1 else new_filters[0]
 
 
 def _key_facts(name: str, left: list[str] | None, right: list[str] | None, left_name: str, right_name: str) -> dict:
@@ -134,6 +167,11 @@ def filtered_join(
 
     This function will perform the same join as polars, but will materialize the left lazyframe first, then convert the join logic into a filter that will get pushed down to the right lazyframe.
 
+    From polars 2.1, ``explain()`` shows the join of a ``cache_memory`` buffer of the left lazyframe with a
+    ``filtered_join`` scan of the right one, which reads the key values from that buffer. The left lazyframe is
+    collected once per ``collect()``, and nothing runs on ``explain()``. ``description`` labels the right scan, and
+    ``log_explain`` logs only the input plans.
+
     Examples:
         Simple usage example:
             >>> df = pl.LazyFrame({"x": [1, 2, 3], "y": [4, 5, 6]}).lazy()
@@ -177,6 +215,7 @@ def filtered_join(
         )
         .collect_schema()
     )
+    suffix = join_kwargs.get("suffix", "_right")
 
     def source_generator(
         with_columns: list[str] | None,
@@ -197,16 +236,7 @@ def filtered_join(
         # need to request them all. We can just request the columns polars
         # wants from us, and the left_on columns for the join.
         if with_columns is not None:
-            all_columns = {*with_columns, *left_on}
-            # If with_columns includes suffixed columns (e.g. "quantity_previous"),
-            # include the base column (e.g. "quantity") so a name conflict occurs
-            # and the suffix gets applied to the right side.
-            suffix = join_kwargs.get("suffix", "_right")
-            for col in with_columns:
-                if col.endswith(suffix):
-                    all_columns.add(col[: -len(suffix)])
-            true_left_columns = [col for col in l1_schema if col in all_columns]
-            left_lf = left_lf.select(true_left_columns)
+            left_lf = left_lf.select(_left_columns(l1_schema, with_columns, left_on, suffix))
 
         if log_explain:
             log.debug(f"filtered_join: Left LazyFrame plan:\n{left_lf.explain()!s}")
@@ -228,27 +258,9 @@ def filtered_join(
             yield true_df
             # Return is a stop iteration here, so we break out of the generator
             return
-        # TODO: We could make this more precise by using pl.Struct to
-        # combine the different columns. That should theoretically get pushed down, but it's not covered by the parsers.
-        new_filters = []
-        for left_col, right_col in zip(left_on, right_on):
-            left_col_ser = left_df[left_col].drop_nulls().unique()
-            # Polars does not push down ``== Series``, so a single value is compared as a Python scalar when that is lossless.
-            if len(left_col_ser) == 1 and pl.Series([left_col_ser[0]], dtype=left_col_ser.dtype).equals(left_col_ser):
-                new_filters.append(pl.col(right_col) == left_col_ser[0])
-            else:
-                values = _exact_python_list(left_col_ser)
-                if values is not None:
-                    # A plain list keeps these values exactly (e.g. integers, strings).
-                    new_filters.append(pl.col(right_col).is_in(values))
-                else:
-                    # A typed Series: Python values would truncate ns temporals and widen Decimal precision.
-                    new_filters.append(pl.col(right_col).is_in(left_col_ser.implode() if _POLARS_IS_IN_IMPLODE else left_col_ser))
-
-        extra_filter = pl.all_horizontal(*new_filters) if len(left_on) > 1 else new_filters[0]
         # Filter the right lazyframe based on the join column in the materialized left df
         # Do not collect yet
-        right_lf = lf2.filter(extra_filter)
+        right_lf = lf2.filter(_right_key_filter(left_df, left_on, right_on))
         df = left_df.lazy().join(right_lf, how=how, left_on=left_on, right_on=right_on, nulls_equal=nulls_equal, **join_kwargs)
         if predicate is not None:
             # This filter application will push the filter down to the right lazyframe for us
@@ -273,7 +285,39 @@ def filtered_join(
             raise RuntimeError(err_msg) from e
 
     detail = _explain_detail_or_facts(description, **_key_facts("on", left_on, right_on, "left_on", "right_on"), how=how)
-    return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=detail)
+    if not POLARS_HAS_LAZYFRAME_RESOLVER:
+        return register_io_source_with_is_pure(source_generator, schema=schema, explain_detail=detail)
+
+    def build(predicate: pl.Expr | None, columns: list[str] | None) -> pl.LazyFrame:
+        left_predicate = restrict_expr_to_columns(predicate, l1_schema.keys()) if predicate is not None else None
+        left_lf = lf1 if left_predicate is None else lf1.filter(left_predicate)
+        if columns is not None:
+            left_lf = left_lf.select(_left_columns(l1_schema, columns, left_on, suffix))
+        left = cache_memory(left_lf, schema=left_lf.collect_schema(), description="left side of filtered_join")
+
+        def right_source(
+            with_columns: list[str] | None,
+            right_predicate: pl.Expr | None,
+            n_rows: int | None,
+            batch_size: int | None,
+        ) -> Iterator[pl.DataFrame]:
+            keys = left.select(left_on).collect()
+            if keys.is_empty():
+                yield pl.DataFrame(schema={k: v for k, v in l2_schema.items() if with_columns is None or k in with_columns})
+                return
+            right_lf = lf2.filter(_right_key_filter(keys, left_on, right_on))
+            if right_predicate is not None:
+                right_lf = right_lf.filter(right_predicate)
+            if with_columns is not None:
+                right_lf = right_lf.select(with_columns)
+            if n_rows is not None:
+                right_lf = right_lf.head(n_rows)
+            yield from collect_lf_in_io_source(right_lf, batch_size)
+
+        right = register_io_source_with_is_pure(right_source, schema=l2_schema, explain_name="filtered_join", explain_detail=detail)
+        return left.join(right, how=how, left_on=left_on, right_on=right_on, nulls_equal=nulls_equal, **join_kwargs)
+
+    return _register_plan(build, lambda: schema, "filtered_join", always_resolve=True, cse_token=object())
 
 
 def filtered_join_asof(

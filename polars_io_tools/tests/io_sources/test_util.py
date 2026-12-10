@@ -1190,15 +1190,17 @@ def _recorded_plan(builds: list, reads: list, **kwargs) -> pl.LazyFrame:
 
 
 @_NEEDS_RESOLVER
-def test_plan_resolver_reuses_its_plan_until_the_version_changes():
-    builds, reads, version = [], [], ["1"]
-    lf = _recorded_plan(builds, reads, version=lambda: version[0])
-    for _ in range(2):
-        assert_frame_equal(lf.collect(), _RESOLVED)
-    assert (len(builds), len(reads)) == (1, 2)
-    version[0] = "2"
+@pytest.mark.parametrize("always_resolve", [True, False], ids=["always_resolve", "reuse"])
+def test_plan_resolver_builds_a_plan_per_collect_only_when_always_resolving(always_resolve):
+    frames = [_RESOLVED]
+
+    def build(predicate, columns):
+        return frames[-1].lazy()
+
+    lf = _register_plan(build, lambda: _RESOLVED.schema, "pushdown_combine", always_resolve=always_resolve)
     assert_frame_equal(lf.collect(), _RESOLVED)
-    assert (len(builds), len(reads)) == (2, 3)
+    frames.append(_RESOLVED.reverse())
+    assert_frame_equal(lf.collect(), frames[-1] if always_resolve else _RESOLVED)
 
 
 @_NEEDS_RESOLVER
