@@ -71,7 +71,7 @@ class TranslatedPredicateVisitor(ExprVisitor[pl.Expr | None]):
 
     def default_visit(self, node: BaseExprNode) -> None:
         # An untranslated expression is only valid on the stored frame if it reads no mapped column.
-        self._result = None if set(node.expr.meta.root_names()) & self.mapping.keys() else node.expr
+        self._result = None if set(node.root_names()) & self.mapping.keys() else node.expr
 
     # Leaf nodes
     def visit_literal(self, node: LiteralNode) -> None:

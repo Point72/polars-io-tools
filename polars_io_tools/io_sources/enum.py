@@ -9,10 +9,12 @@ __all__ = (
     "BitwiseFunctionType",
     "BooleanFunctionType",
     "DataType",
+    "EwmFunctionType",
     "Expr",
     "FunctionType",  # Include the base class
     "ListFunctionType",
     "OperatorType",
+    "RollingFunctionType",
     "StringFunctionType",
     "StructFunctionType",
     "TemporalFunctionType",
@@ -184,6 +186,29 @@ class FunctionType(str, Enum):
 class GenericFunctionType(FunctionType):
     UNKNOWN = "Unknown"  # to signify unknown functions, not in Rust
     FILL_NULL = "FillNull"  # Fill null values with specified value
+
+
+class RollingFunctionType(FunctionType):
+    MIN = "Min"
+    MAX = "Max"
+    MEAN = "Mean"
+    SUM = "Sum"
+    VAR = "Var"
+    STD = "Std"
+    QUANTILE = "Quantile"
+    SKEW = "Skew"
+    KURTOSIS = "Kurtosis"
+    RANK = "Rank"
+    CORR_COV = "CorrCov"
+
+
+class EwmFunctionType(FunctionType):
+    MEAN = "Mean"
+    MEAN_BY = "MeanBy"
+    SUM = "Sum"
+    SUM_BY = "SumBy"
+    STD = "Std"
+    VAR = "Var"
 
 
 class StringFunctionType(FunctionType):
@@ -639,6 +664,8 @@ def get_function_enum(category_key: str, function_name: str) -> FunctionType | N
     # Map from category keys in function_info to their corresponding enum classes
     category_mapping = {
         "Boolean": BooleanFunctionType,
+        "Rolling": RollingFunctionType,
+        "Ewm": EwmFunctionType,
         "StringExpr": StringFunctionType,
         "ArrayExpr": ArrayFunctionType,
         "ListExpr": ListFunctionType,

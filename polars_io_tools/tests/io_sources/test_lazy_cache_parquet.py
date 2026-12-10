@@ -3233,18 +3233,9 @@ def test_cache_parquet_on_sub_second_time_keys(tmp_path):
 # --- Section: Threads and pickling ---
 
 
-def test_cache_parquet_sink_preparation_python_scan_behavior(monkeypatch):
-    """Sink preparation streams nested io_sources on fixed runtimes, materializes on old ones.
-
-    On runtimes where nested streaming io_source collection is known-good
-    (``POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN``, polars >= 1.43.2),
-    ``_prepare_lf_for_sink_from_io_source`` must return the frame lazily (no eager collect of
-    the source), so a large nested source streams into the sink instead of materializing. On
-    older runtimes it must retain the previous behavior: materialize the source eagerly to
-    dodge the partitioned-sink re-entrancy deadlock.
-    """
-    from polars_io_tools._compat import POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
-
+@pytest.mark.parametrize("streams_nested", [True, False])
+@pytest.mark.parametrize("concat", [False, True])
+def test_cache_parquet_sink_preparation_python_scan_behavior(monkeypatch, streams_nested, concat):
     calls = 0
 
     def reader(with_columns, predicate, n_rows, batch_size):
@@ -3253,19 +3244,23 @@ def test_cache_parquet_sink_preparation_python_scan_behavior(monkeypatch):
         yield pl.DataFrame({"a": [1]})
 
     monkeypatch.setattr(lazy_cache_parquet.pl, "thread_pool_size", lambda: 8)
+    monkeypatch.setattr(lazy_cache_parquet, "POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN", streams_nested)
 
-    lf = register_io_source_with_is_pure(reader, schema={"a": pl.Int64})
+    lf = register_io_source_with_is_pure(reader, schema={"a": pl.Int64}).select("a")
+    if concat:
+        lf = pl.concat([pl.LazyFrame(schema={"a": pl.Int64}), lf])
     prepared = lazy_cache_parquet._prepare_lf_for_sink_from_io_source(lf)
 
-    if POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN:
-        # Streamed: the source is not collected during preparation.
-        assert calls == 0
-        assert prepared.collect().to_dict(as_series=False) == {"a": [1]}
-    else:
-        # Materialized: the source is collected eagerly during preparation.
-        assert calls == 1
-        assert prepared.collect().to_dict(as_series=False) == {"a": [1]}
-        assert calls == 1
+    assert calls == (0 if streams_nested else 1)
+    assert prepared.collect().to_dict(as_series=False) == {"a": [1]}
+    assert calls == 1
+
+
+def test_cache_parquet_does_not_materialize_python_scan_literal(monkeypatch):
+    monkeypatch.setattr(lazy_cache_parquet.pl, "thread_pool_size", lambda: 8)
+    monkeypatch.setattr(lazy_cache_parquet, "POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN", False)
+    lf = pl.LazyFrame({"a": [1]}).with_columns(label=pl.lit("PYTHON SCAN"))
+    assert lazy_cache_parquet._prepare_lf_for_sink_from_io_source(lf) is lf
 
 
 def test_cache_parquet_chained_write_does_not_deadlock_at_threads_one():

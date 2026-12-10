@@ -36,6 +36,7 @@ from .._compat import (
     POLARS_SINK_DROPS_JOIN_PREDICATES,
     POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN,
 )
+from ..plan import PythonScan, UnsupportedPlanError, parse_plan
 from .dnf_visitor import ColumnConstraintAnalyzer, DNFClause, convert_expr_to_dnf
 from .range_visitor import _convert_atomic_interval_to_polars_expr, convert_expr_to_datetime_range
 from .restrict_visitor import restrict_expr_to_columns
@@ -76,6 +77,16 @@ def _path_as_file_uri(path: Path | PureWindowsPath) -> str:
     return Path(path_str).as_uri()
 
 
+def _has_python_scan(lf: pl.LazyFrame) -> bool:
+    try:
+        root = parse_plan(lf)
+    except UnsupportedPlanError:
+        # A cache source can contain operators (e.g. concat) or traverser versions the reader doesn't support.
+        plan = lf.explain(optimized=False)
+        return "PYTHON SCAN" in plan or "PYTHON[" in plan
+    return any(isinstance(node, PythonScan) for node in root.walk())
+
+
 def _prepare_lf_for_sink_from_io_source(lf: pl.LazyFrame) -> pl.LazyFrame:
     # On runtimes where nested streaming io_source collection is known-good
     # (``POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN``, polars >= 1.43.2), stream the source
@@ -90,14 +101,13 @@ def _prepare_lf_for_sink_from_io_source(lf: pl.LazyFrame) -> pl.LazyFrame:
     # (``collect_batches``) still lives in ``collect_lf_in_io_source`` and is unaffected by this.
     if POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN:
         return lf
-    plan = lf.explain(optimized=False)
-    has_python_scan = "PYTHON SCAN" in plan or "PYTHON[" in plan
-    if pl.thread_pool_size() > 1 and not has_python_scan and not _sink_drops_join_predicate(lf):
+    if pl.thread_pool_size() > 1 and not _has_python_scan(lf) and not _sink_drops_join_predicate(lf):
         return lf
     return lf.collect().lazy()
 
 
 def _sink_drops_join_predicate(lf: pl.LazyFrame) -> bool:
+    # A filter over a cross join can become a nested loop join only after optimization; parse_plan sees the filter.
     # Such a sink would silently cache rows that the query filters out, so the caller collects the query first, which
     # applies the predicate. This includes polars 1.42.0 and 1.42.1; see POLARS_SINK_DROPS_JOIN_PREDICATES.
     return POLARS_SINK_DROPS_JOIN_PREDICATES and "NESTED LOOP JOIN" in lf.explain()

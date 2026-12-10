@@ -317,7 +317,7 @@ class SQLExpressionVisitor(ExprVisitor[sqlglot.exp.Expression | None]):
         # render the literal from its source expression so nanosecond-column filters stay exact.
         # ``None`` (unrepresentable) skips pushdown, leaving the exact client-side filter.
         if self.dialect == Dialects.CLICKHOUSE and isinstance(value, datetime):
-            self.result = _clickhouse_datetime_literal(node.expr)
+            self.result = _clickhouse_datetime_literal(node.expr) if node.expr is not None else None
             return
         if not has_exact_value(node):
             self.result = None
