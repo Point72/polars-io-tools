@@ -616,9 +616,8 @@ class ExprVisitor(Generic[T]):
 #
 # Built on polars' private ``NodeTraverser`` API (``LazyFrame._ldf.visit()`` plus ``add_expressions`` and ``view_expression``). The traverser exposes
 # a typed view of expression nodes after polars' DSL→IR conversion, which is exactly the shape that arrives at a custom IO source plugin via
-# ``polars.io.plugins.register_io_source``. Structural traversal is driven by ``expr.meta.pop()`` so each sub-node receives an accurate ``pl.Expr``
-# (downstream visitors rely on ``node.expr.meta.root_names()`` and ``~node.expr``); the traverser is used purely for typed dispatch and for direct
-# access to ``Operator``, function-category enums, ``Literal.value``/``dtype`` and ``Cast.dtype``.
+# ``polars.io.plugins.register_io_source``. Child node IDs drive traversal. When parsing a ``pl.Expr``, ``expr.meta.pop()`` matches its
+# subexpressions to those IDs so downstream visitors can use the original ``pl.Expr`` where available.
 # ---------------------------------------------------------------------------
 
 _OPERATOR_NAME_MAP: dict[str, OperatorType] = {op.value: op for op in OperatorType}

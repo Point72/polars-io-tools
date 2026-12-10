@@ -209,6 +209,11 @@ def test_invalid_and_unsupported_plans(lf: pl.LazyFrame) -> None:
         parse_plan(pl.scan_csv(b"x\n1\n"))
 
 
+def test_installed_traverser_layout_is_verified(lf: pl.LazyFrame) -> None:
+    version = lf._ldf.visit().version()
+    assert version in plan._PLAN_VERSIONS, f"Verify plan layouts for traverser {version} (Polars {pl.__version__}) before adding it to _PLAN_VERSIONS"
+
+
 def test_unverified_layout_rejected_only_for_plans(monkeypatch: pytest.MonkeyPatch, lf: pl.LazyFrame) -> None:
     monkeypatch.setattr(plan, "_PLAN_VERSIONS", frozenset())
     with pytest.raises(plan.UnsupportedPlanVersionError, match="traverser version"):

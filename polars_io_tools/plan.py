@@ -248,7 +248,11 @@ class Distinct(_UnaryPlan):
 
 
 class PlanVisitor:
-    """Walk plan inputs left to right. Call ``super()`` from an overridden visit method to continue down that branch."""
+    """Unlike ``ExprVisitor``, visit inputs recursively from left to right by default.
+
+    Call ``super()`` in an overridden visit method to continue down that branch. For plans deep enough to hit
+    Python's recursion limit, use ``PlanNode.walk()`` instead.
+    """
 
     def visit(self, node: PlanNode) -> None:
         node.accept(self)

@@ -512,9 +512,12 @@ file metadata to determine a scan's schema.
 `root.walk()` visits each node before its inputs, from left to right. Override a
 `PlanVisitor` method to skip a branch or handle a particular operator. Each
 expression root has an `output_name`; it cannot be evaluated as a `pl.Expr`.
-`parse_plan` raises `polars_io_tools.plan.UnsupportedPlanError` for an unsupported
-plan node or traverser version. For an unsupported expression, it returns the
-plan with an `UnknownNode` in place of that expression.
+Unsupported plan nodes raise `polars_io_tools.plan.UnsupportedPlanNodeError`.
+These include `with_row_index`, `explode`, `unpivot`, `.cache()`, and vertical
+and horizontal concatenation. An unrecognized traverser version raises
+`UnsupportedPlanVersionError`; both errors derive from `UnsupportedPlanError`.
+For an unsupported expression, the reader returns the plan with an `UnknownNode`
+in place of that expression.
 
 ### `disable_optimizations`
 
