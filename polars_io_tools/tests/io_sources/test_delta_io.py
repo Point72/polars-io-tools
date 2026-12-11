@@ -23,7 +23,7 @@ from hypothesis import given, note, strategies as st
 from polars.testing import assert_frame_equal
 
 import polars_io_tools as cpl
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES, POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL
 from polars_io_tools.io_sources import delta_io
 from polars_io_tools.io_sources.delta_io import (
     _MAPPING_BLOCK_TAG,
@@ -528,10 +528,15 @@ def test_delta_partition_pushdown_datetime_mapped_eq_prunes_uris(delta_tables):
 
 
 def test_delta_partition_pushdown_ne_keeps_empty_string(tmp_path):
-    """delta-rs reads the "" partition as null, so "!=" must not prune it; the source returns it."""
+    """delta-rs reads the "" partition as null, so "!=" must not prune it.
+
+    Before Polars 2.2 the source returns it, as Polars reads it as ''. From Polars 2.2 it reads it as null, as
+    pl.scan_delta does, so "!=" drops it.
+    """
     path = str(tmp_path / "t")
     write_deltalake(path, pl.DataFrame({"c": ["a", "", "b"], "i": [0, 1, 2]}).to_arrow(), mode="overwrite", partition_by=["c"])
-    assert sorted(cpl.scan_delta(path, credential_provider=None).filter(pl.col("c") != "a").collect()["i"]) == [1, 2]
+    expected = [2] if POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL else [1, 2]
+    assert sorted(cpl.scan_delta(path, credential_provider=None).filter(pl.col("c") != "a").collect()["i"]) == expected
 
 
 _NAN = float("nan")
@@ -574,6 +579,29 @@ def test_delta_partition_pushdown_ne_keeps_the_rows_of_a_native_scan_of_a_null_i
     pred = pl.col("q") != 1
     out = cpl.scan_delta(path, credential_provider=None).filter(pred).collect()
     assert sorted(out["i"]) == sorted(pl.scan_delta(path).filter(pred).collect()["i"])
+
+
+@pytest.mark.parametrize(
+    "pred",
+    [
+        pl.lit(True),
+        pl.col("s") != "a",
+        pl.col("s") == "",
+        pl.col("s").is_null(),
+        pl.col("s").is_not_null(),
+        pl.col("s").is_in(["", "a"]),
+        ~pl.col("s").is_in(["a"]),
+    ],
+    ids=["all", "ne", "eq_empty", "is_null", "is_not_null", "in_empty", "not_in"],
+)
+def test_delta_partition_pushdown_reads_an_empty_string_partition_as_a_native_scan_does(tmp_path, pred):
+    """Polars 2.2 reads an empty string partition value from the Delta log as null, and earlier versions as ''."""
+    path = str(tmp_path / "t")
+    pl.DataFrame({"s": ["", None, "a", ""], "i": range(4)}).write_delta(path, delta_write_options={"partition_by": ["s"]})
+    expected = pl.scan_delta(path).filter(pred).select("s", "i").sort("i").collect()
+    for pushdown in (True, False):
+        out = cpl.scan_delta(path, credential_provider=None, pushdown_predicate_deltalake=pushdown).filter(pred).select("s", "i").sort("i").collect()
+        assert_frame_equal(out, expected)
 
 
 def test_scan_delta_collects_the_columns_of_its_schema_in_order(tmp_path):

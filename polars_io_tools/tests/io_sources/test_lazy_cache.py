@@ -11,6 +11,7 @@ import os
 import pickle
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import KW_ONLY, dataclass, field
 
@@ -950,6 +951,32 @@ def test_cache_output_is_hinted_sorted_by_order_by_only_without_partitions(parti
     if not partition_cols:
         assert_frame_equal(out, out.sort("j", "k"))
     assert known_sorted(cached, ["j", "k"]) == (known and POLARS_ELIDES_SORTED_SORTS)
+
+
+class _CountingStore(dict):
+    def __init__(self):
+        super().__init__()
+        self.reads = Counter()
+
+    def __getitem__(self, key):
+        self.reads[key] += 1
+        return super().__getitem__(key)
+
+
+@pytest.mark.parametrize("partition_cols", [(), ("p",)], ids=["unpartitioned", "partitioned"])
+def test_a_collect_reads_each_cached_value_once(source, tracked_frame, partition_cols):
+    store = _CountingStore()
+    lf = tracked_frame.piot.cache(store, order_by="x", partition_cols=partition_cols)
+    lf.filter(pl.col("p")).select("x", "x2").collect()
+    partial = lf.select("x", "x2", "y2")
+    store.reads.clear()
+    partial.explain()
+    assert not store.reads
+    for query in (partial, partial):
+        store.reads.clear()
+        assert_frame_equal(query.collect().sort("x"), source.data.select("x", "x2", "y2"))
+        assert store.reads
+        assert max(store.reads.values()) == 1
 
 
 _NEEDS_RESOLVER = pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="cache is a resolver from polars 2.1")

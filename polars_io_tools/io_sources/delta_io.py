@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import polars as pl
 
-from .._compat import POLARS_GE_2, POLARS_HAS_COLLECT_BATCHES
+from .._compat import POLARS_GE_2, POLARS_HAS_COLLECT_BATCHES, POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL
 from .base import get_parsed_expr
 from .dnf_visitor import convert_expr_to_dnf
 from .enum import DataType
@@ -120,7 +120,7 @@ def _scan_parquet_with_delta_uris(
         for name, dtype in polars_schema.items():
             main_schema[name] = dtype
 
-    return pl.scan_parquet(
+    lf = pl.scan_parquet(
         file_uris,
         schema=main_schema or None,
         hive_schema=(hive_schema or None) if partition_columns else None,
@@ -132,6 +132,8 @@ def _scan_parquet_with_delta_uris(
         cast_options=pl.ScanCastOptions._default_iceberg(),
         **({} if POLARS_GE_2 else {"rechunk": rechunk or False}),
     )
+    empty_as_null = [name for name, dtype in hive_schema.items() if dtype == pl.String] if POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL else []
+    return lf.with_columns(pl.col(empty_as_null).replace("", None)) if empty_as_null else lf
 
 
 def _convert_literal_for_partition(value: Any, dtype: pl.DataType | None) -> Any:

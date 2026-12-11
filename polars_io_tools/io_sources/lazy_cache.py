@@ -174,7 +174,8 @@ def cache(
         - Turn on debug level logging for more info about the cache hits and misses.
         - From polars 2.1, a query whose columns and partitions are all cached reads them from memory without a Python
           scan or its OpenTelemetry span, and ``explain()`` shows the cached data. The cache is looked up again on
-          every ``collect()`` and ``explain()``; for a persistent cache, that reads the cached columns.
+          every ``collect()`` and ``explain()``; that checks which keys it holds, and reads the cached columns only
+          when the query needs nothing else.
 
     Examples:
         Simple usage example:
@@ -247,8 +248,11 @@ def cache(
 
     def find_cached(
         return_columns: list[str], predicate: pl.Expr | None
-    ) -> tuple[dict[_PartitionKey, dict[str, pl.Series]], dict[_PartitionKey | None, pl.LazyFrame]]:
-        """The cached columns of the partitions ``predicate`` may need, and the frames to collect for the rest."""
+    ) -> tuple[dict[_PartitionKey, list[str]], dict[_PartitionKey | None, pl.LazyFrame]]:
+        """The cached columns of the partitions ``predicate`` may need, and the frames to collect for the rest.
+
+        This checks which keys the cache holds without reading their values; ``load_cached`` reads them.
+        """
         # Columns to look up and fill in the cache. When column_granularity is False we collect
         # and store the whole schema on any miss (under the existing per-column keys), so a
         # partition's first touch pulls every column and later selects are pure hits.
@@ -283,8 +287,8 @@ def cache(
             else:
                 raise NotImplementedError
 
-        # Set up a variable to store the data that goes into the final result, keyed by partition
-        data: dict[_PartitionKey, dict[str, pl.Series]] = {}
+        # Set up a variable to store the cached columns that go into the final result, keyed by partition
+        found: dict[_PartitionKey, list[str]] = {}
 
         # Build a frame of the partition values we have, and apply the partition_predicate to select relevant partitions
         filtered_partition_dfs = []
@@ -296,24 +300,18 @@ def cache(
 
                 # Partition values in this frame are needed for the return value
                 for row in partition_df.iter_rows(named=True):
-                    partition_key = _partition_key(row)
-                    cache_key = _CacheKey(col=col, df_key=df_key, partition_key=partition_key)
-                    data.setdefault(partition_key, {})[col] = cache[cache_key]
-                    log.debug("Using cached partition: %s", cache_key)
+                    found.setdefault(_partition_key(row), []).append(col)
 
             elif partitions:  # Partitions will be an empty dict if the col was in the cache
-                partition_key = _partition_key({})
-                cache_key = _CacheKey(col=col, df_key=df_key, partition_key=partition_key)
-                data.setdefault(partition_key, {})[col] = cache[cache_key]
-                log.debug("Using cached partition: %s", cache_key)
+                found.setdefault(_partition_key({}), []).append(col)
 
         # For each partition identified in the existing cache, check if we need to query the lazy frame for more columns
         frames_to_collect = {}
         # query_predicate will represent the query for the partitions we do not have in the cache yet
         query_predicate = partition_predicate
 
-        for partition_key, partition_data in data.items():
-            cols_to_collect = [c for c in columns_to_select if c not in partition_data]
+        for partition_key, cached_cols in found.items():
+            cols_to_collect = [c for c in columns_to_select if c not in cached_cols]
             if not cols_to_collect:
                 continue
             if partition_cols:
@@ -333,7 +331,7 @@ def cache(
         # We don't know the partition key, so need to include the partition columns in the query,
         # and will need to partition this frame when saving the results
         # TODO: If all the partition cols are enums/bools, then could detect when all partitions are present and skip the step
-        if partition_cols or not data:
+        if partition_cols or not found:
             cols_to_collect = columns_to_select.copy()
             # Make sure to include the partition columns in the query
             for p in set(partition_cols).difference(cols_to_collect):
@@ -380,7 +378,17 @@ def cache(
                     else self.select(cols_to_collect).sort(list(order_by))
                 )
 
-        return data, frames_to_collect
+        return found, frames_to_collect
+
+    def load_cached(found: dict[_PartitionKey, list[str]]) -> dict[_PartitionKey, dict[str, pl.Series]]:
+        """The values of the cached columns ``find_cached`` found, keyed by partition."""
+        data: dict[_PartitionKey, dict[str, pl.Series]] = {}
+        for partition_key, cols in found.items():
+            for col in cols:
+                cache_key = _CacheKey(col=col, df_key=df_key, partition_key=partition_key)
+                data.setdefault(partition_key, {})[col] = cache[cache_key]
+                log.debug("Using cached partition: %s", cache_key)
+        return data
 
     def combine(data: dict[_PartitionKey, dict[str, pl.Series]], return_columns: list[str], predicate: pl.Expr | None) -> pl.DataFrame:
         """The requested columns of every partition in ``data``, filtered by ``predicate``."""
@@ -403,7 +411,8 @@ def cache(
     ) -> Iterator[pl.DataFrame]:
         """A generator that returns a dataframe from the cache."""
         return_columns = list(schema) if with_columns is None else with_columns
-        data, frames_to_collect = find_cached(return_columns, predicate)
+        found, frames_to_collect = find_cached(return_columns, predicate)
+        data = load_cached(found)
 
         # Collect all the frames together in a single call for efficiency
         if frames_to_collect:
@@ -459,9 +468,9 @@ def cache(
         def build(predicate: pl.Expr | None, columns: list[str] | None) -> pl.LazyFrame:
             if cache_mode == "cache":
                 return_columns = list(schema) if columns is None else columns
-                data, frames_to_collect = find_cached(return_columns, predicate)
+                found, frames_to_collect = find_cached(return_columns, predicate)
                 if not frames_to_collect:
-                    return combine(data, return_columns, None).lazy()
+                    return combine(load_cached(found), return_columns, None).lazy()
             return source
 
         lf = _register_plan(build, lambda: schema, "cache", always_resolve=True, cse_token=object())
