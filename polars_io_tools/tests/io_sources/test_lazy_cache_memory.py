@@ -21,6 +21,7 @@ from polars.exceptions import ComputeError
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 
+from polars_io_tools._compat import POLARS_HAS_LAZYFRAME_RESOLVER
 from polars_io_tools.io_sources import cache_memory
 from polars_io_tools.tests.helpers.cache_helpers import RecordingSource
 from polars_io_tools.tests.helpers.cases import HOUR_US, NEW_YORK_FIRST_0130_US, as_params
@@ -588,3 +589,30 @@ def test_nested_memory_cache_build_does_not_deadlock(threads, scenario):
     result = run_in_subprocess(script, threads=threads)
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     assert "OK" in result.stdout
+
+
+@pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="cache_memory is a resolver from polars 2.1")
+def test_explain_builds_nothing_and_shows_the_buffer_once_built():
+    calls = []
+    lf = cache_memory(_counting_builder(REGIONS, calls), schema=REGIONS.schema)
+    assert "PYTHON[cache_memory] SCAN" in lf.explain()
+    assert not calls
+    assert_frame_equal(lf.collect(), REGIONS)
+    plan = lf.filter(pl.col("v") > 15).explain()
+    assert plan.startswith("RESOLVER[name: cache_memory,")
+    assert "PYTHON" not in plan
+    assert_frame_equal(lf.filter(pl.col("v") > 15).collect(), REGIONS.filter(pl.col("v") > 15))
+    assert len(calls) == 1
+
+
+@pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="cache_memory is a resolver from polars 2.1")
+def test_explain_shows_the_buffer_only_for_built_partitions():
+    calls = []
+    lf = cache_memory(_counting_builder(REGIONS, calls), schema=REGIONS.schema, partition_cols="region")
+    us, eu = (lf.filter(pl.col("region") == region) for region in ("us", "eu"))
+    us.collect()
+    assert "PYTHON" not in us.explain()
+    assert "PYTHON[cache_memory] SCAN" in eu.explain()
+    assert_frame_equal(eu.collect(), REGIONS.filter(pl.col("region") == "eu"))
+    assert len(calls) == 2
+    assert "PYTHON" not in eu.explain()

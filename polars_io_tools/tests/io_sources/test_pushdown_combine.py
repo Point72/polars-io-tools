@@ -2395,7 +2395,7 @@ class TestPushdownCombinePickle:
         assert_frame_equal(result, expected, check_row_order=False)
 
 
-@pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="the plan behind pushdown_combine shows in explain() from polars 2.0")
+@pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="the plan behind pushdown_combine shows in explain() from polars 2.1")
 def test_explain_shows_the_plan_behind_pushdown_combine():
     data = pl.LazyFrame({"date": [date(2024, 1, d) for d in range(1, 13)], "val": [float(d) for d in range(1, 13)]})
     lf = pushdown_combine(

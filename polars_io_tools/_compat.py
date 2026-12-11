@@ -28,9 +28,15 @@ POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN = version.parse(pl.__version__) >= ve
 # known_sorted and known_sortedness need this version.
 POLARS_ELIDES_SORTED_SORTS = version.parse(pl.__version__) >= version.parse("1.40.0")
 
+# Polars 2.2.0 reads the partition values of a Delta table from its log rather than its file paths, so it reads an empty
+# string partition value as null. Earlier versions read it as an empty string, as a hive-partitioned Parquet scan does.
+POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL = version.parse(pl.__version__) >= version.parse("2.2.0")
+
 # Polars 2.0.0 added LazyFrameResolver, which returns a LazyFrame that polars inlines and optimizes in place of a Python
-# IO source, so the plan behind pushdown_combine, ts_with_columns, pushdown_pivot and pushdown_unpivot shows in explain().
-POLARS_HAS_LAZYFRAME_RESOLVER = version.parse(pl.__version__) >= version.parse("2.0.0")
+# IO source, so the plan behind pushdown_combine, ts_with_columns, pushdown_pivot, pushdown_unpivot, concat_named, cache
+# and cache_memory shows in explain(). Polars 2.0.x panics before calling a resolver when a filter compares a
+# Categorical or Enum column with a Series literal, so these features use resolvers from 2.1.0.
+POLARS_HAS_LAZYFRAME_RESOLVER = version.parse(pl.__version__) >= version.parse("2.1.0")
 
 # Polars 2.1.0 pushes a filter on the on column of a join_asof to the right frame, widened by the tolerance and strategy,
 # which is what filtered_join_asof does. It also widens string and integer tolerances, and pushes a one-sided bound when

@@ -15,7 +15,7 @@ import pytest
 from polars.testing import assert_frame_equal
 
 import polars_io_tools as cpl
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES, POLARS_HAS_LAZYFRAME_RESOLVER
 from polars_io_tools.testing import io_source_assert
 from polars_io_tools.tests.helpers.cases import as_params
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
@@ -175,6 +175,15 @@ def test_concat_named_pruning(case: PruningCase):
         assert seen[key], f"{key} was not read"
         if how_read is not READ_WITH_OR_WITHOUT_FILTER:
             assert all((p is not None) == (how_read is READ_WITH_FILTER) for p in seen[key]), (key, seen[key])
+
+
+@pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="the plan behind concat_named shows in explain() from polars 2.1")
+def test_explain_shows_only_the_matching_sources():
+    foo, bar = (pl.LazyFrame({"a": [1]}).with_columns(name=pl.lit(name)) for name in ("foo_data", "bar_data"))
+    plan = cpl.concat_named({("foo",): foo, ("bar",): bar}, ["source"]).filter(pl.col("source") == "foo").explain()
+    assert plan.startswith("RESOLVER[name: concat_named,")
+    assert "foo_data" in plan
+    assert "bar_data" not in plan
 
 
 class StoredInteger(int):

@@ -83,7 +83,7 @@ def ts_with_columns(
         lookahead (timedelta): How far forward to extend from the filter dates. Similar to lookback, this expands the upper bound of the converted intervals so downstream operations can access near-future data when needed.
         linked_cols (List[str]): Columns whose filters should be converted to index_col filters. Specifically, all filters on these columns will be relaxed by looking backwards by `lookback` amount and applied to the `index_col` instead.
         log_explain (bool, default False): If True, logs the query plans for debugging purposes.
-        description (str | None, default None): Optional free-form description of this source instance, attached to its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to the index column, linked columns, lookback and lookahead. On polars 2 ``explain()`` shows the whole plan behind the source instead, and this is not used.
+        description (str | None, default None): Optional free-form description of this source instance, attached to its OpenTelemetry span (``explain_detail``) before polars 2.1. Defaults to the index column, linked columns, lookback and lookahead. From polars 2.1 ``explain()`` shows the whole plan behind the source instead, and this is not used.
         _disable_optimizations (bool, default False): If True, replaces ts_with_columns by with_columns, disabling the push down optimizations we perform.
         expressions (pl.Expr | List[pl.Expr] | Callable[[pl.LazyFrame], pl.LazyFrame], default None): Deprecated.
 
