@@ -172,12 +172,19 @@ Useful for understanding what gets pushed down.
 
 ```python
 lf.piot.filtered_join(lf2, on=None, how="inner", *, left_on=None, right_on=None,
-                      nulls_equal=False, log_explain=False, **join_kwargs)
+                      nulls_equal=False, log_explain=False, description=None, keys=None,
+                      buffer_left=True, **join_kwargs)
 ```
 
 Inner or left join that materializes the left frame and pushes its join keys to `lf2` as
 an `is_in(...)` filter before joining. Equivalent results to `LazyFrame.join`, but `lf2`
 only produces matching rows.
+
+With `keys` (a list or Series for one join column, or a DataFrame with the `left_on`
+columns), nothing is materialized: the result is a plain join of `lf1` with `lf2` filtered
+by those keys. The keys must include every left key value that should match. From Polars
+2.1, `buffer_left=False` joins `lf1` itself, so `explain()` shows its plan, at the cost of
+computing its key columns a second time.
 
 ### `filtered_join_asof`
 

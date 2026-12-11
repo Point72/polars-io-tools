@@ -1,6 +1,6 @@
 import datetime
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Literal
 
 import polars as pl
@@ -96,6 +96,21 @@ def _right_key_filter(left_df: pl.DataFrame, left_on: list[str], right_on: list[
     return pl.all_horizontal(*new_filters) if len(new_filters) > 1 else new_filters[0]
 
 
+def _key_frame(keys: pl.DataFrame | pl.Series | Sequence, left_on: list[str], left_schema: pl.Schema) -> pl.DataFrame:
+    """``keys`` as a frame of the ``left_on`` columns, cast to their dtypes in the left frame."""
+    dtypes = {col: left_schema[col] for col in left_on}
+    if isinstance(keys, pl.DataFrame):
+        missing = [col for col in left_on if col not in keys.columns]
+        if missing:
+            raise ValueError(f"keys is missing the left_on columns {missing}")
+        return keys.select(left_on).cast(dtypes)
+    if isinstance(keys, str):
+        raise TypeError("keys must be a list, Series or DataFrame of key values, not a str")
+    if len(left_on) != 1:
+        raise ValueError(f"keys must be a DataFrame with the columns {left_on} when joining on more than one column")
+    return pl.DataFrame({left_on[0]: keys}).cast(dtypes)
+
+
 def _key_facts(name: str, left: list[str] | None, right: list[str] | None, left_name: str, right_name: str) -> dict:
     """Join keys as ``explain_detail`` facts: one fact when both sides name the same columns, else one per side."""
     return {name: left} if left == right else {left_name: left, right_name: right}
@@ -160,6 +175,8 @@ def filtered_join(
     nulls_equal: bool = False,
     log_explain: bool = False,
     description: str | None = None,
+    keys: pl.DataFrame | pl.Series | Sequence | None = None,
+    buffer_left: bool = True,
     **join_kwargs,
 ) -> pl.LazyFrame:
     """
@@ -171,6 +188,29 @@ def filtered_join(
     ``filtered_join`` scan of the right one, which reads the key values from that buffer. The left lazyframe is
     collected once per ``collect()``, and nothing runs on ``explain()``. ``description`` labels the right scan, and
     ``log_explain`` logs only the input plans.
+
+    Args:
+        lf1: The left LazyFrame.
+        lf2: The right LazyFrame, which receives the ``is_in`` filter on its join keys.
+        on: Column(s) to join on when both frames name them the same. Cannot be used with ``left_on``/``right_on``.
+        how: ``"inner"`` (default) or ``"left"``.
+        left_on: Join column(s) of ``lf1``. Must be given with ``right_on`` if ``on`` is not.
+        right_on: Join column(s) of ``lf2``.
+        nulls_equal: Not supported; raises ``NotImplementedError`` if True.
+        log_explain: Whether to log the input plans, and before polars 2.1 the plans built for each query.
+        description: Optional free-form description of this source instance, attached to its OpenTelemetry span
+            (``explain_detail``).
+        keys: The left key values, if known up front: a list or Series for one join column, or a DataFrame with the
+            ``left_on`` columns. The right frame is then filtered by them in the plan, and the result is a plain
+            ``lf1.join(lf2.filter(...))`` whose plan polars optimizes and shows in full, on every polars version. They
+            must include every left key value that should match: a missing one silently drops its matches (its rows
+            with ``how="inner"``, its right columns with ``how="left"``), while extra ones only read more of ``lf2``.
+            Filters on other left columns no longer narrow the keys. ``description`` is not used.
+        buffer_left: From polars 2.1, whether the left lazyframe is collected once into a ``cache_memory`` buffer that
+            both the join and the right scan read (default). If False, the join reads ``lf1`` itself, so
+            ``explain()`` shows its plan, and the right scan collects its key columns separately, so they are computed
+            twice. Ignored before polars 2.1 and when ``keys`` is given.
+        **join_kwargs: Passed to ``LazyFrame.join``.
 
     Examples:
         Simple usage example:
@@ -199,6 +239,9 @@ def filtered_join(
         log.debug(f"filtered_join: Right LazyFrame plan:\n{lf2.explain()!s}")
 
     l1_schema = lf1.collect_schema()
+    if keys is not None:
+        right_lf = lf2.filter(_right_key_filter(_key_frame(keys, left_on, l1_schema), left_on, right_on))
+        return lf1.join(right_lf, how=how, left_on=left_on, right_on=right_on, **join_kwargs)
     l2_schema = lf2.collect_schema()
 
     # To get the schema, we match polars behavior by performing the join
@@ -293,7 +336,8 @@ def filtered_join(
         left_lf = lf1 if left_predicate is None else lf1.filter(left_predicate)
         if columns is not None:
             left_lf = left_lf.select(_left_columns(l1_schema, columns, left_on, suffix))
-        left = cache_memory(left_lf, schema=left_lf.collect_schema(), description="left side of filtered_join")
+        left = cache_memory(left_lf, schema=left_lf.collect_schema(), description="left side of filtered_join") if buffer_left else left_lf
+        left_keys = left.select(left_on) if buffer_left else left_lf.select(left_on).unique()
 
         def right_source(
             with_columns: list[str] | None,
@@ -301,11 +345,11 @@ def filtered_join(
             n_rows: int | None,
             batch_size: int | None,
         ) -> Iterator[pl.DataFrame]:
-            keys = left.select(left_on).collect()
-            if keys.is_empty():
+            key_frame = left_keys.collect()
+            if key_frame.is_empty():
                 yield pl.DataFrame(schema={k: v for k, v in l2_schema.items() if with_columns is None or k in with_columns})
                 return
-            right_lf = lf2.filter(_right_key_filter(keys, left_on, right_on))
+            right_lf = lf2.filter(_right_key_filter(key_frame, left_on, right_on))
             if right_predicate is not None:
                 right_lf = right_lf.filter(right_predicate)
             if with_columns is not None:
@@ -317,7 +361,7 @@ def filtered_join(
         right = register_io_source_with_is_pure(right_source, schema=l2_schema, explain_name="filtered_join", explain_detail=detail)
         return left.join(right, how=how, left_on=left_on, right_on=right_on, nulls_equal=nulls_equal, **join_kwargs)
 
-    return _register_plan(build, lambda: schema, "filtered_join", always_resolve=True, cse_token=object())
+    return _register_plan(build, lambda: schema, "filtered_join", always_resolve=buffer_left, cse_token=object())
 
 
 def filtered_join_asof(

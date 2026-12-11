@@ -130,6 +130,8 @@ class PIOTOperations:
     @functools.wraps(filtered_join)
     def filtered_join(self, *args, **kwargs) -> pl.LazyFrame:
         if self._DISABLE_OPTIMIZATIONS:
+            for name in ("log_explain", "description", "keys", "buffer_left"):
+                kwargs.pop(name, None)
             return self._lf.join(*args, **kwargs)
         return filtered_join(self._lf, *args, **kwargs)
 
