@@ -26,6 +26,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 
 dependencies = [
@@ -52,6 +53,7 @@ full = [
     "tqdm",
 ]
 develop = [
+    "benched",
     "build",
     "bump-my-version",
     "check-dist",
@@ -62,9 +64,11 @@ develop = [
     "hatchling",
     "hypothesis>=6.100",
     "mdformat",
+    "mdformat-myst",
     "mdformat-tables>=1",
     "opentelemetry-sdk",
     "pytest",
+    "pytest-benchmark",
     "pytest-cov",
     "ruff",
     "twine",
@@ -93,6 +97,9 @@ develop = [
 [project.urls]
 Repository = "https://github.com/Point72/polars-io-tools"
 Homepage = "https://github.com/Point72/polars-io-tools"
+
+[tool.benched]
+benchmark_paths = ["polars_io_tools/benchmarks"]
 
 [tool.bumpversion]
 current_version = "0.4.0"
@@ -148,6 +155,10 @@ packages = [
 addopts = [
     "-vvv",
     "--junitxml=junit.xml",
+]
+markers = [
+    "ci: benchmark cases small enough to run on every change",
+    "full: benchmark cases that only run in a full benchmark sweep",
 ]
 testpaths = "polars_io_tools/tests"
 

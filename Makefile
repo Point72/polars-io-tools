@@ -45,16 +45,16 @@ lint-py:  ## lint python with ruff
 	python -m ruff format --check polars_io_tools
 
 lint-docs:  ## lint docs with mdformat and codespell
-	python -m mdformat --check README.md docs/wiki/
-	python -m codespell_lib README.md docs/wiki/
+	python -m mdformat --check README.md $(wildcard docs/src) docs/wiki/
+	python -m codespell_lib README.md $(wildcard docs/src) docs/wiki/
 
 fix-py:  ## autoformat python code with ruff
 	python -m ruff check --fix polars_io_tools
 	python -m ruff format polars_io_tools
 
 fix-docs:  ## autoformat docs with mdformat and codespell
-	python -m mdformat README.md docs/wiki/
-	python -m codespell_lib --write README.md docs/wiki/
+	python -m mdformat README.md $(wildcard docs/src) docs/wiki/
+	python -m codespell_lib --write README.md $(wildcard docs/src) docs/wiki/
 
 lint: lint-py lint-docs  ## run all linters
 lints: lint
@@ -70,7 +70,7 @@ check-dist:  ## check python sdist and wheel with check-dist
 	check-dist -v
 
 check-types:  ## check python types with ty
-	ty check --python $$(which python)
+	python -m ty check
 
 checks: check-dist
 
@@ -90,6 +90,26 @@ coverage:  ## run tests and collect test coverage
 
 # Alias
 tests: test
+
+##############
+# BENCHMARKS #
+##############
+.PHONY: benchmark benchmark-ci benchmark-list benchmark-publish benchmark-view
+
+benchmark:  ## run the full benchmark suite
+	python -m benched run
+
+benchmark-ci:  ## run the quick benchmark subset without timing it
+	python -m pytest polars_io_tools/benchmarks --benchmark-disable -m "ci"
+
+benchmark-list:  ## list collected benchmarks
+	python -m benched list
+
+benchmark-publish:  ## generate website of benchmark results
+	python -m benched report --format html --output build/benchmarks
+
+benchmark-view: benchmark-publish  ## view website of benchmark results
+	python -m benched serve build/benchmarks --port 8000 --open
 
 ###########
 # VERSION #
