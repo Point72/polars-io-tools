@@ -5,6 +5,7 @@ the filter the right source receives: per column, the keys of an ``is_in``, the 
 bare Boolean column. join_between rows compare the joined columns with an expected frame.
 """
 
+import textwrap
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -15,16 +16,22 @@ import pytest
 from polars.testing import assert_frame_equal
 
 from polars_io_tools import join_between
-from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_COLLECT_BATCHES, POLARS_PUSHES_ASOF_FILTERS
+from polars_io_tools._compat import (
+    POLARS_ELIDES_SORTED_SORTS,
+    POLARS_HAS_COLLECT_BATCHES,
+    POLARS_HAS_LAZYFRAME_RESOLVER,
+    POLARS_PUSHES_ASOF_FILTERS,
+)
 from polars_io_tools.io_sources.base import BinaryExprNode, ColumnNode, FunctionNode, LiteralNode, get_literal_value, get_parsed_expr
 from polars_io_tools.io_sources.enum import BooleanFunctionType, OperatorType
-from polars_io_tools.io_sources.join import filtered_join_asof
+from polars_io_tools.io_sources.join import filtered_join, filtered_join_asof
 from polars_io_tools.io_sources.sortedness import known_sorted
 from polars_io_tools.testing import io_source_assert
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars
 from polars_io_tools.tests.helpers.cases import as_params
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
 from polars_io_tools.tests.helpers.polars_versions import polars_has
+from polars_io_tools.tests.helpers.subprocesses import run_in_subprocess
 
 
 def _flatten_conjuncts(node):
@@ -826,3 +833,130 @@ def test_join_between_output_is_hinted_sorted(how, by):
     out = result.collect()
     assert_frame_equal(out, out.sort(keys))
     assert known_sorted(result, keys) == POLARS_ELIDES_SORTED_SORTS
+
+
+_SPLIT_LEFT = pl.DataFrame({"id": [1, 2, 3], "v": [10, 20, 30]})
+_SPLIT_RIGHT = pl.DataFrame({"k": [1, 2, 4, 5], "w": [1, 2, 4, 5]})
+_NEEDS_RESOLVER = pytest.mark.skipif(not POLARS_HAS_LAZYFRAME_RESOLVER, reason="filtered_join is a resolver from polars 2.1")
+
+
+def _recorded_join(left: pl.DataFrame, right: pl.DataFrame, **kwargs) -> tuple[pl.LazyFrame, list, list]:
+    """``filtered_join`` of ``left`` and ``right`` on ``id``/``k``, and the filters each side received, one per read."""
+    left_reads, right_reads = [], []
+    joined = filtered_join(
+        io_source_assert(left, left_reads.append), io_source_assert(right, right_reads.append), left_on="id", right_on="k", **kwargs
+    )
+    return joined, left_reads, right_reads
+
+
+@_NEEDS_RESOLVER
+def test_explain_shows_the_join_behind_filtered_join_and_reads_nothing():
+    joined, left_reads, right_reads = _recorded_join(_SPLIT_LEFT, _SPLIT_RIGHT)
+    plan = joined.filter(pl.col("v") > 10).explain()
+    assert plan.startswith("RESOLVER[name: filtered_join,")
+    assert "INNER JOIN" in plan
+    assert "PYTHON[filtered_join] SCAN" in plan
+    assert (left_reads, right_reads) == ([], [])
+
+
+@_NEEDS_RESOLVER
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_filtered_join_reads_each_side_once_per_collect(engine):
+    joined, left_reads, right_reads = _recorded_join(_SPLIT_LEFT, _SPLIT_RIGHT)
+    query = joined.filter(pl.col("v") > 10)
+    expected = _SPLIT_LEFT.join(_SPLIT_RIGHT, left_on="id", right_on="k").filter(pl.col("v") > 10)
+    for collects in (1, 2):
+        assert_frame_equal(pl.concat([query, query]).collect(engine=engine), pl.concat([expected, expected]), check_row_order=False)
+        assert (len(left_reads), len(right_reads)) == (collects, collects)
+    assert_frame_equal(_SPLIT_RIGHT.filter(right_reads[-1]), _SPLIT_RIGHT.filter(pl.col("k").is_in([2, 3])))
+
+
+@_NEEDS_RESOLVER
+def test_filtered_join_does_not_read_the_right_side_for_an_empty_left_side():
+    joined, _, right_reads = _recorded_join(_SPLIT_LEFT.clear(), _SPLIT_RIGHT)
+    assert joined.collect().is_empty()
+    assert not right_reads
+
+
+@_NEEDS_RESOLVER
+@pytest.mark.parametrize("threads", [1, 2], ids=["one_thread", "two_threads"])
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("buffer_left", [True, False], ids=["buffered", "unbuffered"])
+def test_nested_filtered_joins_do_not_deadlock(threads, engine, buffer_left):
+    """The right side of each join reads the keys of its left side, which here is another ``filtered_join``."""
+    script = textwrap.dedent(
+        f"""
+        import faulthandler
+        import polars as pl
+        from polars_io_tools.io_sources.join import filtered_join
+
+        faulthandler.dump_traceback_later(30, exit=True)
+        left = pl.LazyFrame({{"id": list(range(100)), "v": list(range(100))}})
+        right = pl.LazyFrame({{"k": list(range(0, 200, 2)), "w": list(range(100))}})
+        inner = filtered_join(left, right, left_on="id", right_on="k", buffer_left={buffer_left!r})
+        outer = filtered_join(inner.select("id", "w"), right, left_on="id", right_on="k", suffix="_2", buffer_left={buffer_left!r})
+        query = outer.filter(pl.col("w") > 3)
+        results = pl.collect_all([query, query.select(pl.len()), pl.concat([inner, inner])], engine={engine!r})
+        assert results[0].height == results[1].item() == 46, results
+        faulthandler.cancel_dump_traceback_later()
+        print("OK")
+        """
+    )
+    result = run_in_subprocess(script, threads=threads)
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "OK" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        pytest.param([1, 2, 3, 9], id="list"),
+        pytest.param(pl.Series([1, 2, 3, 9], dtype=pl.Int32), id="series"),
+        pytest.param(pl.DataFrame({"id": [1, 2, 3, 9]}), id="frame"),
+    ],
+)
+def test_filtered_join_with_keys_is_a_plain_join_of_the_filtered_right_side(keys):
+    """Keys that include every left key value give the plain join; the extra 9 only widens the right filter."""
+    joined, left_reads, right_reads = _recorded_join(_SPLIT_LEFT, _SPLIT_RIGHT, keys=keys)
+    plan = joined.explain()
+    assert "filtered_join" not in plan
+    assert "JOIN" in plan
+    assert_frame_equal(joined.collect(), _SPLIT_LEFT.join(_SPLIT_RIGHT, left_on="id", right_on="k"), check_row_order=False)
+    assert len(left_reads) == len(right_reads) == 1
+    assert_frame_equal(_SPLIT_RIGHT.filter(right_reads[0]), _SPLIT_RIGHT.filter(pl.col("k").is_in([1, 2, 3, 9])))
+
+
+def test_filtered_join_with_keys_on_several_columns():
+    left = pl.DataFrame({"a": [1, 1, 2], "b": ["x", "y", "x"], "v": [1, 2, 3]})
+    right = pl.DataFrame({"a": [1, 1, 2, 2], "b": ["x", "y", "x", "y"], "w": [1, 2, 3, 4]})
+    joined = filtered_join(left.lazy(), right.lazy(), on=["a", "b"], how="left", keys=left.select("b", "a"))
+    assert_frame_equal(joined.collect(), left.join(right, on=["a", "b"], how="left"), check_row_order=False)
+
+
+@pytest.mark.parametrize(
+    ("keys", "on", "error"),
+    [
+        pytest.param(pl.DataFrame({"x": [1]}), "id", ValueError, id="frame_without_the_key_column"),
+        pytest.param([1], ["id", "v"], ValueError, id="list_for_several_columns"),
+        pytest.param("1", "id", TypeError, id="str"),
+    ],
+)
+def test_filtered_join_rejects_keys_it_cannot_match(keys, on, error):
+    with pytest.raises(error):
+        filtered_join(_SPLIT_LEFT.lazy(), _SPLIT_LEFT.lazy(), on=on, keys=keys)
+
+
+@_NEEDS_RESOLVER
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_unbuffered_filtered_join_shows_the_left_plan_and_reads_its_keys_separately(engine):
+    joined, left_reads, right_reads = _recorded_join(_SPLIT_LEFT, _SPLIT_RIGHT, buffer_left=False)
+    query = joined.filter(pl.col("v") > 10)
+    plan = query.explain()
+    assert "cache_memory" not in plan
+    assert 'col("v") > 10' in plan
+    assert (left_reads, right_reads) == ([], [])
+    expected = _SPLIT_LEFT.join(_SPLIT_RIGHT, left_on="id", right_on="k").filter(pl.col("v") > 10)
+    for collects in (1, 2):
+        assert_frame_equal(query.collect(engine=engine), expected, check_row_order=False)
+        assert (len(left_reads), len(right_reads)) == (2 * collects, collects)
+    assert_frame_equal(_SPLIT_RIGHT.filter(right_reads[-1]), _SPLIT_RIGHT.filter(pl.col("k").is_in([2, 3])))

@@ -8,7 +8,8 @@ import polars as pl
 
 from polars_io_tools.io_sources.restrict_visitor import restrict_expr_to_columns
 
-from .util import _explain_detail_or_facts, collect_lf_in_io_source, register_io_source_with_is_pure
+from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER
+from .util import _explain_detail_or_facts, _register_plan, collect_lf_in_io_source, register_io_source_with_is_pure
 
 __all__ = ("concat_named",)
 
@@ -37,6 +38,7 @@ def concat_named(
     do not prune branches. See https://github.com/pola-rs/polars/issues/24782 for context.
     With native ``pl.concat``, filtering on a literal column still executes all branches;
     ``concat_named`` intercepts the predicate and only materializes matching LazyFrames.
+    From polars 2.1, ``explain()`` shows the concat of the matching LazyFrames instead of a Python scan.
 
     Args:
         lf_dict (Dict[Any, pl.LazyFrame]): Dictionary mapping identifier tuples to LazyFrames. Each key should be a tuple whose length
@@ -48,9 +50,11 @@ def concat_named(
             - A tuple: (column_name, data_type) to explicitly set the column type
             The order of elements in this list must match the order of values in the dictionary keys.
 
-        log_explain (bool, default False): If True, logs the LazyFrame execution plan for debugging purposes.
+        log_explain (bool, default False): If True, logs the LazyFrame execution plan for debugging purposes. Not used
+            from polars 2.1, where ``explain()`` shows it.
 
-        description: Optional free-form description of this source instance, attached to its OpenTelemetry span (``explain_detail``).
+        description: Optional free-form description of this source instance, attached to its OpenTelemetry span
+            (``explain_detail``) before polars 2.1. Not used from polars 2.1.
 
         **kwargs (Any): Additional arguments passed to `pl.concat()` for concatenation.
 
@@ -188,23 +192,25 @@ def concat_named(
         }
     )
 
+    def build(predicate: pl.Expr | None, columns: list[str] | None) -> pl.LazyFrame:
+        restricted_predicate = restrict_expr_to_columns(predicate, col_names) if predicate is not None else None
+        if restricted_predicate is None:
+            return pl.concat(data_dict.values(), **kwargs)  # type: ignore[return-value]
+        lf_ids = set(index_df.filter(restricted_predicate).select(lf_id_col).to_series().to_list())
+        lf_to_concat = [lf for lf_id, lf in data_dict.items() if lf_id in lf_ids]
+        if not lf_to_concat:
+            return pl.LazyFrame(schema=schema)
+        if kwargs.get("how", "vertical").startswith(("vertical", "diagonal")):
+            lf_to_concat.insert(0, pl.LazyFrame(schema=schema))
+        return pl.concat(lf_to_concat, **kwargs)
+
     def source_gen(
         with_columns: list[str] | None,
         predicate: pl.Expr | None,
         n_rows: int | None,
         batch_size: int | None,
     ) -> Iterator[pl.DataFrame]:
-        restricted_predicate = restrict_expr_to_columns(predicate, col_names) if predicate is not None else None
-        true_lf: pl.LazyFrame
-        if restricted_predicate is not None:
-            lf_ids = set(index_df.filter(restricted_predicate).select(lf_id_col).to_series().to_list())
-            lf_to_concat = [lf for lf_id, lf in data_dict.items() if lf_id in lf_ids]
-            if lf_to_concat and kwargs.get("how", "vertical").startswith(("vertical", "diagonal")):
-                # An empty frame with the full schema keeps the columns and supertypes of pruned branches.
-                lf_to_concat.insert(0, pl.LazyFrame(schema=schema))
-            true_lf = pl.concat(lf_to_concat, **kwargs) if lf_to_concat else pl.LazyFrame(schema=schema)
-        else:
-            true_lf = pl.concat(data_dict.values(), **kwargs)  # type: ignore[assignment]
+        true_lf = build(predicate, with_columns)
         if predicate is not None:
             true_lf = true_lf.filter(predicate)
         if with_columns is not None:
@@ -221,5 +227,7 @@ def concat_named(
             err_msg += f"\n\nWhile running the above, received error: {e.__class__.__name__}:{e}"
             raise RuntimeError(err_msg) from e
 
+    if POLARS_HAS_LAZYFRAME_RESOLVER:
+        return _register_plan(build, lambda: schema, "concat_named")
     detail = _explain_detail_or_facts(description, identifier_cols=col_names, frames=len(lf_dict))
     return register_io_source_with_is_pure(source_gen, schema=schema, explain_detail=detail)

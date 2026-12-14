@@ -17,6 +17,15 @@ def test_filtered_join():
     assert explain == df1.join(df2, "a", maintain_order="left").filter(pl.col("b") == 5).explain()
 
 
+def test_filtered_join_ignores_its_own_options():
+    df1 = pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]}).lazy()
+    df2 = pl.DataFrame({"a": [1, 2, 3], "c": [7, 8, 9]}).lazy()
+    with cpl.disable_optimizations():
+        explain = df1.piot.filtered_join(df2, "a", keys=[2], buffer_left=False, log_explain=True, description="d").explain()
+
+    assert explain == df1.join(df2, "a").explain()
+
+
 def test_join_asof():
     df1 = pl.DataFrame({"a": [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3)], "b": [4, 5, 6]}).lazy()
     df2 = pl.DataFrame({"a": [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3)], "c": [7, 8, 9]}).lazy()

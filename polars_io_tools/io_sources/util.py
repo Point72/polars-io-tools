@@ -7,6 +7,7 @@ import math
 import operator
 import os
 import socket
+import uuid
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from datetime import date, datetime, timedelta
 from enum import Enum
@@ -598,15 +599,26 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
     from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
 
     class _PlanResolver(LazyFrameResolver):
-        def __init__(self, build: Callable[[pl.Expr | None, list[str] | None], pl.LazyFrame], schema: Callable[[], Any]) -> None:
+        def __init__(
+            self,
+            build: Callable[[pl.Expr | None, list[str] | None], pl.LazyFrame],
+            schema: Callable[[], Any],
+            always_resolve: bool = False,
+            cse_token: object = None,
+        ) -> None:
             self._build = build
             self._schema = schema
+            self._always_resolve = always_resolve
+            self._cse_token = cse_token
 
         def schema(self) -> Any:
             try:
                 return self._schema()
             except Exception as e:
                 raise pl.exceptions.ComputeError(f"{type(self).__name__} failed: {e.__class__.__name__}: {e}") from e
+
+        def cse_eq(self, other: object) -> bool:
+            return self._cse_token is not None and isinstance(other, _PlanResolver) and other._cse_token is self._cse_token
 
         def resolve_lazyframe(
             self,
@@ -630,7 +642,8 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
                 lf = lf.select(columns) if columns else lf.drop("*")
             if limit is not None:
                 lf = lf.head(limit)
-            return lf, ResolvedLazyFrameProps(applied_filters=range(len(filters)))
+            version_key = uuid.uuid4().hex if self._always_resolve else None
+            return lf, ResolvedLazyFrameProps(version_key=version_key, applied_filters=range(len(filters)))
 
     class _PushdownCombineResolver(_PlanResolver):
         pass
@@ -644,17 +657,56 @@ if POLARS_HAS_LAZYFRAME_RESOLVER:
     class _PushdownUnpivotResolver(_PlanResolver):
         pass
 
+    class _ConcatNamedResolver(_PlanResolver):
+        pass
+
+    class _CacheResolver(_PlanResolver):
+        pass
+
+    class _CacheMemoryResolver(_PlanResolver):
+        pass
+
+    class _FilteredJoinResolver(_PlanResolver):
+        pass
+
     _PushdownCombineResolver.__name__ = "pushdown_combine"
     _TsWithColumnsResolver.__name__ = "ts_with_columns"
     _PushdownPivotResolver.__name__ = "pushdown_pivot"
     _PushdownUnpivotResolver.__name__ = "pushdown_unpivot"
+    _ConcatNamedResolver.__name__ = "concat_named"
+    _CacheResolver.__name__ = "cache"
+    _CacheMemoryResolver.__name__ = "cache_memory"
+    _FilteredJoinResolver.__name__ = "filtered_join"
     _PLAN_RESOLVERS = {
-        cls.__name__: cls for cls in (_PushdownCombineResolver, _TsWithColumnsResolver, _PushdownPivotResolver, _PushdownUnpivotResolver)
+        cls.__name__: cls
+        for cls in (
+            _PushdownCombineResolver,
+            _TsWithColumnsResolver,
+            _PushdownPivotResolver,
+            _PushdownUnpivotResolver,
+            _ConcatNamedResolver,
+            _CacheResolver,
+            _CacheMemoryResolver,
+            _FilteredJoinResolver,
+        )
     }
 
 
-def _register_plan(build: Callable[[pl.Expr | None, list[str] | None], pl.LazyFrame], schema: Callable[[], Any], explain_name: str) -> pl.LazyFrame:
-    return _PLAN_RESOLVERS[explain_name](build, schema).lazy()
+def _register_plan(
+    build: Callable[[pl.Expr | None, list[str] | None], pl.LazyFrame],
+    schema: Callable[[], Any],
+    explain_name: str,
+    *,
+    always_resolve: bool = False,
+    cse_token: object = None,
+) -> pl.LazyFrame:
+    """A LazyFrame whose plan is ``build(predicate, columns)`` for each query, shown in ``explain()`` as ``explain_name``.
+
+    Polars reuses the plan for repeated identical queries unless ``always_resolve``, which builds it again on every
+    ``collect()`` and ``explain()`` for features whose plan depends on state that changes. References whose resolvers
+    share a ``cse_token`` are resolved and run once per query.
+    """
+    return _PLAN_RESOLVERS[explain_name](build, schema, always_resolve, cse_token).lazy()
 
 
 def _limit_before_filter(io_source):

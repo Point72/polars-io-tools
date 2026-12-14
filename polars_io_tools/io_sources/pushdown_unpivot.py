@@ -60,9 +60,9 @@ def pushdown_unpivot(
         variable_name (str, default "variable"): Name of the variable column in the output.
         value_name (str, default "value"): Name of the value column in the output.
         is_pure (bool, default True): Whether the underlying source is pure (deterministic). Forwarded to ``register_io_source``
-            on polars 1. On polars 2 the plan is inlined, and this is not used.
+            before polars 2.1. From polars 2.1 the plan is inlined, and this is not used.
         description (str | None, default None): Optional free-form description of this source instance, attached to
-            its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to ``index`` and ``on``. On polars 2
+            its OpenTelemetry span (``explain_detail``) before polars 2.1. Defaults to ``index`` and ``on``. From polars 2.1
             ``explain()`` shows the whole plan behind the source instead, and this is not used.
 
     Returns:

@@ -936,8 +936,8 @@ def pushdown_combine(
         log_explain (bool, default False): If True, logs the query plans for debugging purposes.
 
         description (str | None, default None): Optional free-form description of this source instance, attached to
-            its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to the columns each source has a FilterSpec
-            for. On polars 2 ``explain()`` shows the whole plan behind the source instead, and this is not used.
+            its OpenTelemetry span (``explain_detail``) before polars 2.1. Defaults to the columns each source has a FilterSpec
+            for. From polars 2.1 ``explain()`` shows the whole plan behind the source instead, and this is not used.
 
     Returns:
         pl.LazyFrame: A LazyFrame that, when filtered and collected, will:

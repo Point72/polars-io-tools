@@ -53,12 +53,13 @@ from collections.abc import Callable, Iterator, Sequence
 
 import polars as pl
 
-from .._compat import POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
+from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER, POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
 from .restrict_visitor import restrict_expr_to_columns
 from .util import (
     PartitionKey,
     _explain_detail_or_facts,
     _lossy_python_key,
+    _register_plan,
     collect_lf_in_io_source,
     partition_exclusion_predicate,
     partition_key,
@@ -156,6 +157,10 @@ def cache_memory(
     source). This is inherent to "collect once and reuse" and differs from a pass-through
     source.
 
+    From polars 2.1, once the buffer holds everything a query needs, ``explain()`` shows the
+    buffer itself, and the query reads it without a Python scan or its OpenTelemetry span.
+    Until then it shows the Python scan that builds the buffer.
+
     Args:
         self_or_fn (pl.LazyFrame | Callable[[], pl.LazyFrame]): The source to memoize.
             A zero-argument callable returning a ``LazyFrame`` (executed at most once, on
@@ -181,6 +186,7 @@ def cache_memory(
             partition row order is unspecified. Empty (default) is identical to the
             single-buffer form.
         description (str | None, default None): Optional free-form description of this source instance, attached to its OpenTelemetry span (``explain_detail``).
+            From polars 2.1, not shown for a query that reads only the buffer.
 
     Returns:
         pl.LazyFrame: A LazyFrame with ``schema``, backed by a generator over a one-time
@@ -361,6 +367,9 @@ def cache_memory(
             build_cond.notify_all()
         return new_data
 
+    def restrict_to_partitions(predicate: pl.Expr | None) -> pl.Expr | None:
+        return restrict_expr_to_columns(predicate, set(partition_cols)) if predicate is not None and partition_cols else None
+
     def source_generator(
         with_columns: list[str] | None,
         predicate: pl.Expr | None,
@@ -368,8 +377,7 @@ def cache_memory(
         batch_size: int | None,
     ) -> Iterator[pl.DataFrame]:
         # Restrict the pushed predicate to the partition columns to prune which partitions we build.
-        restricted_pred = restrict_expr_to_columns(predicate, set(partition_cols)) if predicate is not None and partition_cols else None
-        buf = get_buffer(restricted_pred)
+        buf = get_buffer(restrict_to_partitions(predicate))
         lf = buf.lazy()
         if predicate is not None:
             lf = lf.filter(predicate)
@@ -411,4 +419,14 @@ def cache_memory(
     # for a callable schema) accepts a zero-arg callable schema and resolves it lazily. We hand it the
     # memoizing ``get_schema`` so Polars and the buffer reconciliation agree on one resolved schema.
     detail = _explain_detail_or_facts(description, partition_cols=partition_cols)
-    return register_io_source_with_is_pure(io_source=source_generator, schema=get_schema, explain_detail=detail)
+    source = register_io_source_with_is_pure(io_source=source_generator, schema=get_schema, explain_detail=detail)
+    if not POLARS_HAS_LAZYFRAME_RESOLVER:
+        return source
+
+    def build(predicate: pl.Expr | None, columns: list[str] | None) -> pl.LazyFrame:
+        with build_cond:
+            if build_error is None and data is not None and _plan_build(restrict_to_partitions(predicate)) is _NOTHING:
+                return data.lazy()
+        return source
+
+    return _register_plan(build, get_schema, "cache_memory", always_resolve=True, cse_token=object())

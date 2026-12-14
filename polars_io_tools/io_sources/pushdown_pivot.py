@@ -105,7 +105,7 @@ def pushdown_pivot(
             first-appearance ordering matches a bare pivot.
         separator, column_naming: Forwarded to the underlying ``pivot``.
         is_pure (bool, default True): Whether the underlying source is pure (deterministic). Forwarded to
-            ``register_io_source`` on polars 1. On polars 2 the plan is inlined, and this is not used.
+            ``register_io_source`` before polars 2.1. From polars 2.1 the plan is inlined, and this is not used.
         dense_on (bool, default False): Caller's assertion that every ``index`` value in the source has at least one row for every value in ``on_columns``.
             When the wrapper synthesizes an upstream row filter ``on ∈ S`` (because the downstream selects only some pivoted
             output columns), that filter drops index values that have no row for any value in ``S``. Bare ``pl.LazyFrame.pivot``
@@ -119,8 +119,8 @@ def pushdown_pivot(
             Has no effect when no upstream ``on`` filter is synthesized (no projection, full projection, or
             ``maintain_order=True``).
         description (str | None, default None): Optional free-form description of this source instance, attached to
-            its OpenTelemetry span (``explain_detail``) on polars 1. Defaults to ``on``, ``index`` and ``values``. On
-            polars 2 ``explain()`` shows the whole plan behind the source instead, and this is not used.
+            its OpenTelemetry span (``explain_detail``) before polars 2.1. Defaults to ``on``, ``index`` and ``values``. From
+            polars 2.1 ``explain()`` shows the whole plan behind the source instead, and this is not used.
 
     Returns:
         pl.LazyFrame: A LazyFrame whose output is identical to the equivalent ``source.pivot(...)`` call, but which the optimizer can push

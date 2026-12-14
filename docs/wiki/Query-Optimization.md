@@ -33,6 +33,19 @@ Supports `how="inner"` (default) and `how="left"`, single- or multi-column `on` 
 `left_on`/`right_on`). The optimization pays off most when the right frame is a large or
 remote source and the left frame is comparatively small.
 
+If you already know the key values, pass them as `keys` and nothing is materialized:
+`filtered_join` returns a plain join with the right frame filtered by those keys, and
+`explain()` shows both plans. The keys must include every left key value that should
+match; extra ones only read more of the right frame.
+
+```python
+left.piot.filtered_join(right, on="x", keys=[1, 2, 3])
+```
+
+From Polars 2.1, `explain()` shows the join, with the left frame collected once into a
+`cache_memory` buffer. Pass `buffer_left=False` to keep the left frame's plan in the join
+instead; its key columns are then computed a second time to filter the right frame.
+
 ## Join time-series frames with temporal pushdown
 
 `filtered_join_asof` is the asof (ordered/temporal) counterpart of `filtered_join`: it
