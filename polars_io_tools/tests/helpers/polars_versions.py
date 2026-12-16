@@ -23,6 +23,7 @@ POLARS_BEHAVIORS: dict[str, tuple[str, str]] = {
     "pushes_widening_cast": ("2.1.0", "a filter above a widening cast reaches the source (polars#23369)"),
     "pushes_forward_asof_filter": ("2.1.0", "a filter after a forward join_asof reaches the right source"),
     "simplifies_eq_true": ("2.1.0", "a filter col == True reaches the source as col"),
+    "reads_empty_delta_partitions_as_null": ("2.2.0", "scan_delta reads an empty string partition value as null, from the Delta log, not as ''"),
 }
 
 

@@ -190,8 +190,11 @@ lf = scan_delta("s3://bucket/path/to/table")
 result = lf.filter(pl.col("date") == pl.date(2024, 6, 1)).collect()
 ```
 
-Partition pushdown is on by default (`pushdown_predicate_deltalake=True`); set it to
-`False` to fall back to the standard `pl.scan_delta` path. Use `aws_profile=` to select
+From Polars 1.40 this file skipping is done by `pl.scan_delta` itself, using both the
+partition values and the file statistics in the Delta log. Before Polars 1.40,
+`scan_delta` lists the files of the matching partitions itself
+(`pushdown_predicate_deltalake=True`, the default); set it to `False` to fall back to
+the standard `pl.scan_delta` path. The setting does nothing from Polars 1.40. Use `aws_profile=` to select
 S3 credentials when you are not passing an explicit `credential_provider`.
 
 ## Bridge from another dataframe library

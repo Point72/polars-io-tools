@@ -343,8 +343,10 @@ scan_delta(source, *, version=None, storage_options=None, credential_provider="a
            aws_profile=None, pushdown_predicate_deltalake=True) -> pl.LazyFrame
 ```
 
-Lazily read a Delta Lake table. Wraps `pl.scan_delta`, adds partition pruning
-(`pushdown_predicate_deltalake=True`), and restores logical types recorded by `sink_delta`.
+Lazily read a Delta Lake table. Wraps `pl.scan_delta` and restores logical types recorded
+by `sink_delta`. Before Polars 1.40 it also adds partition pruning
+(`pushdown_predicate_deltalake=True`); from Polars 1.40 `pl.scan_delta` skips files itself
+and that setting does nothing.
 
 ### `from_narwhals`
 

@@ -24,9 +24,10 @@ POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN = version.parse(pl.__version__) >= ve
 # known_sorted and known_sortedness need this version.
 POLARS_ELIDES_SORTED_SORTS = version.parse(pl.__version__) >= version.parse("1.40.0")
 
-# Polars 2.2.0 reads the partition values of a Delta table from its log rather than its file paths, so it reads an empty
-# string partition value as null. Earlier versions read it as an empty string, as a hive-partitioned Parquet scan does.
-POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL = version.parse(pl.__version__) >= version.parse("2.2.0")
+# Polars 1.40.0 skips the files of a Delta table that a filter cannot match by their partition values and their file
+# statistics together (polars#27102), and reads deletion vectors. Before it, scan_delta lists the files of the matching
+# partitions itself, with the code in _legacy/delta_pruning_pre_1_40.py.
+POLARS_PRUNES_DELTA_FILES = version.parse(pl.__version__) >= version.parse("1.40.0")
 
 # Polars 2.0.0 added LazyFrameResolver, which returns a LazyFrame that polars inlines and optimizes in place of a Python
 # IO source, so the plan behind pushdown_combine, ts_with_columns, pushdown_pivot, pushdown_unpivot, concat_named, cache
