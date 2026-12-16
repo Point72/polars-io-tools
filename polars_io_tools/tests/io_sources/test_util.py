@@ -32,7 +32,6 @@ from polars_io_tools.testing import PredicateTracker, io_source_assert
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars, assert_translated_text
 from polars_io_tools.tests.helpers.cases import as_params
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
-from polars_io_tools.tests.helpers.polars_versions import polars_has
 from polars_io_tools.tests.helpers.subprocesses import SUBPROCESS_TIMEOUT_S, run_in_subprocess
 
 _SMALL_FRAME = pl.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50], "c": ["x", "y", "x", "y", "x"]})
@@ -148,8 +147,7 @@ class TestRegisterIoSourceWithIsPure:
         lf = register_io_source_with_is_pure(_tracking_source(tracker), schema=tracker.df.schema)
         result = lf.join(lf, on="id", how="inner").collect(engine="in-memory" if POLARS_GE_2 else "auto")
         assert_frame_equal(result, pl.DataFrame({"id": [1, 2, 3], "value": [10, 20, 30], "value_right": [10, 20, 30]}), check_row_order=False)
-        if polars_has("pure_udf_cse"):
-            assert tracker.call_count == 1
+        assert tracker.call_count == 1
 
     @pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
     @pytest.mark.parametrize(

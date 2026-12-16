@@ -526,12 +526,9 @@ def filtered_join_asof(
         if predicate is not None:
             lf_joined = lf_joined.filter(predicate)
 
-        # TODO: Remove when this does not interfere with parquet. Should be
-        # release >1.30.0
+        # A source must return only the columns Polars asks for: the in-memory engine does not drop the others itself.
         if with_columns_set is not None:
             lf_joined = lf_joined.select([col for col in schema if col in with_columns_set])
-        else:
-            lf_joined = lf_joined.select(schema.keys())
 
         if n_rows is not None:
             lf_joined = lf_joined.head(n_rows)

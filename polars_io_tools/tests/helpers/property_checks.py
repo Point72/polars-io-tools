@@ -12,14 +12,13 @@ from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 
 from polars_io_tools.tests.helpers.assertions import failure_note
-from polars_io_tools.tests.helpers.polars_versions import polars_has
 from polars_io_tools.tests.helpers.strategies import POLARS_ERRORS
 
 
 def _filtered(frame: pl.DataFrame, expr: pl.Expr) -> pl.Series:
     """For each row of ``frame``, whether ``frame.filter(expr)`` keeps it."""
     kept = frame.with_row_index("__row").filter(expr)["__row"]
-    return pl.int_range(frame.height, dtype=kept.dtype, eager=True).is_in(kept.implode() if polars_has("is_in_takes_a_list_value") else kept)
+    return pl.int_range(frame.height, dtype=kept.dtype, eager=True).is_in(kept.implode())
 
 
 def _projected(frame: pl.DataFrame, expr: pl.Expr) -> pl.Series:
