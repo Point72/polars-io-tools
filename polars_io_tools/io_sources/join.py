@@ -4,7 +4,6 @@ from collections.abc import Iterator, Sequence
 from typing import Literal
 
 import polars as pl
-from packaging import version
 
 from .._compat import POLARS_HAS_LAZYFRAME_RESOLVER, POLARS_PUSHES_ASOF_FILTERS
 from .base import get_parsed_expr
@@ -24,12 +23,6 @@ from .util import _explain_detail_or_facts, _register_plan, collect_lf_in_io_sou
 __all__ = ("filtered_join", "filtered_join_asof", "join_between")
 
 log = logging.getLogger(__name__)
-
-# In polars versions >1.31.0
-# polars will push down filters on join columns for us.
-_POLARS_PUSHDOWN_FILTERS_JOIN_COLUMNS = version.parse(pl.__version__) > version.parse("1.31.0")
-# Polars >= 1.28 deprecates is_in with a same-dtype Series in favour of an imploded list, which older versions do not broadcast.
-_POLARS_IS_IN_IMPLODE = version.parse(pl.__version__) >= version.parse("1.28.0")
 
 
 def _exact_python_list(series: pl.Series) -> list | None:
@@ -92,7 +85,7 @@ def _right_key_filter(left_df: pl.DataFrame, left_on: list[str], right_on: list[
                 new_filters.append(pl.col(right_col).is_in(values))
             else:
                 # A typed Series: Python values would truncate ns temporals and widen Decimal precision.
-                new_filters.append(pl.col(right_col).is_in(left_col_ser.implode() if _POLARS_IS_IN_IMPLODE else left_col_ser))
+                new_filters.append(pl.col(right_col).is_in(left_col_ser.implode()))
     return pl.all_horizontal(*new_filters) if len(new_filters) > 1 else new_filters[0]
 
 
@@ -114,54 +107,6 @@ def _key_frame(keys: pl.DataFrame | pl.Series | Sequence, left_on: list[str], le
 def _key_facts(name: str, left: list[str] | None, right: list[str] | None, left_name: str, right_name: str) -> dict:
     """Join keys as ``explain_detail`` facts: one fact when both sides name the same columns, else one per side."""
     return {name: left} if left == right else {left_name: left, right_name: right}
-
-
-def _rename_columns_in_filters(
-    left_predicate: pl.Expr,
-    left_on: list[str],
-    right_on: list[str],
-    right_schema: dict,
-) -> pl.Expr | None:
-    """
-    Convert left_predicate to a predicate on a LazyFrame with 'right_schema' where
-    we map left_on columns to right_on columns, in order.
-    So if we have left_on=[A, B, C], right_on=[A1, B1, C1]
-    We will convert the left_predicate to the right predicate using the mapping
-    {A: A1, B: B1, C: C1}
-
-    This operation is effectively renaming the columns in the left predicate to match the right schema.
-    """
-    container = {}
-    # Since we are only dealing with columns specified in left_on and right_on,
-    # we know they exist on the original tables as-is. Thus, we can avoid needing
-    # to handle suffixes that might have been added by polars.
-    schema = {k: v for k, v in right_schema.items() if k in right_on}
-
-    def _dummy_source(
-        with_columns: list[str] | None,
-        predicate: pl.Expr | None,
-        n_rows: int | None,
-        batch_size: int | None,
-    ) -> Iterator[pl.DataFrame]:
-        container["predicate"] = predicate
-        df = pl.DataFrame({}, schema=schema)
-        if predicate is not None:
-            df.filter(predicate)
-        if with_columns is not None:
-            df = df.select(with_columns)
-        yield df
-
-    lf = register_io_source_with_is_pure(_dummy_source, schema=schema, explain_name="filtered_join.predicate_rename")
-    # We apply the rename here to have polars change the column names for us
-    # NOTE: we are performing the rename right to left here. This might seem a bit
-    # counterintuitive, but we are renaming the right columns to the left columns.
-    # So, when we give our filters to this LazyFrame, the Polars engine will give our
-    # custom io source the renamed columns which match the schema before the rename.
-    rename_mapping = {right: left for left, right in zip(left_on, right_on)}
-    renamed_lf = lf.rename({right: left for left, right in zip(left_on, right_on)})
-    log.debug(f"Renaming LazyFrame schema {right_schema} with the mapping: {rename_mapping}")
-    _ = renamed_lf.filter(left_predicate).collect()  # Trigger the lazy evaluation to apply the renames
-    return container.get("predicate", None)
 
 
 def filtered_join(
@@ -507,47 +452,12 @@ def filtered_join_asof(
         # previous query's predicate from narrowing later collections of this source.
         left_lf = lf1
         right_lf = lf2
-        right_filters_from_by = None
         parsed_predicate = get_parsed_expr(predicate) if predicate is not None else None
         with_columns_set = set(with_columns) if with_columns is not None else None
 
         if parsed_predicate is not None:
-            # A join_asof is like a left join but where we match on nearest keys. Since a left join
-            # keeps all rows from the left dataframe and pulls in matches from the right, we can push
-            # all filters to the left side down.
-            if not _POLARS_PUSHDOWN_FILTERS_JOIN_COLUMNS:
-                full_left_predicate = restrict_expr_to_columns(parsed_predicate, l1_schema.keys())
-                if full_left_predicate is not None:
-                    # If we have a predicate, we can push it down to the left lazyframe
-                    # We only do so if polars does not
-                    left_lf = left_lf.filter(full_left_predicate)
-
-                if by_left is not None and by_right is not None:
-                    # If we have set by_left and by_right, then we can, additionally, push down filters
-                    # on the by columns to both lazyframes. Since we already applied everything we can to the left,
-                    # we focus here on the right LazyFrame. Now, we restrict the left lazyframe to just the by_left columns
-                    left_predicate = restrict_expr_to_columns(parsed_predicate, by_left)
-                    if left_predicate is not None:
-                        if by_left == by_right:
-                            # If by_left and by_right are the same, we can just use the left predicate
-                            # to filter the right lazyframe as well, we know columns are in both.
-                            right_filters_from_by = left_predicate
-                        else:
-                            # In this case, we have to "rename" the left predicate to match the right schema.
-                            # This is because we must apply this filter BEFORE we pass in our LazyFrame to polars
-                            # to perform a true join_asof. Now, this isn't comprehensive. There could be columns that have the
-                            # suffix added to them that we would miss in the renaming. However, since we pass the same filters to
-                            # polars AFTER we let polars perform the join_asof, we know the result is the same.
-                            right_filters_from_by = _rename_columns_in_filters(
-                                left_predicate,
-                                left_on=by_left,
-                                right_on=by_right,
-                                right_schema=l2_schema,
-                            )
-                else:
-                    right_filters_from_by = None
-
-            right_lf = right_lf.filter(right_filters_from_by) if right_filters_from_by is not None else right_lf
+            # Polars pushes the filters on the left frame's columns and on the by columns to both frames itself.
+            # Only the filter on the right frame's on column, widened by the tolerance, is added here.
             right_extended_filters = []
             empty_interval = False
 

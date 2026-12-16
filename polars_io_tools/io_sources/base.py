@@ -1,16 +1,10 @@
 import datetime
 import logging
-import warnings
 from abc import ABC, abstractmethod
 from typing import Any, Generic, TypeVar
 
 import polars as pl
-from packaging import version
-
-try:
-    from polars._plr import _expr_nodes as en  # polars >= 1.32
-except ImportError:
-    from polars.polars import _expr_nodes as en  # polars < 1.32
+from polars._plr import _expr_nodes as en
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, computed_field, model_validator
 
 from .enum import (  # noqa: F401 -- DataType, Expr and TimeUnit stay importable from this module
@@ -41,12 +35,6 @@ __all__ = (
     "has_exact_value",
     "is_value_order_preserving_cast",
 )
-
-
-if version.parse(pl.__version__) < version.parse("1.28.0"):
-    warnings.warn(
-        "Polars versions < 1.28.0 do not push down casts to custom io sources, including implicit casts. This means that, for example, filters that are comparisons of a datetime column with nanosecond precision with a python datetime object (which has microsecond precision) will not get pushed down."
-    )
 
 
 class BaseExprNode(BaseModel, ABC):
@@ -947,22 +935,11 @@ def get_parsed_expr(expr_or_node: pl.Expr | BaseExprNode) -> BaseExprNode | None
 
 
 def convert_datetime_to_polars(dt_val: datetime.datetime, schema_cast: Any | None = None) -> pl.Expr:
-    """Helper function to convert a datetime value to a Polars expression that is eligible for predicate pushdown.
+    """A datetime value as a nanosecond Polars literal, cast to ``schema_cast`` if given.
 
-    This is only needed for polars<1.28.
+    Polars before 1.28 needed this for the literal to be pushed down; it stays for callers that already use it.
     """
-    if version.parse(pl.__version__) > version.parse("1.28"):
-        new_expr = pl.lit(dt_val, dtype=pl.Datetime(time_unit="ns"))
-    else:
-        # Related to polars issue: https://github.com/pola-rs/polars/issues/21790
-        import polars.polars as inner_pl  # type: ignore[import-not-found]
-        from polars._utils.wrap import wrap_expr
-
-        if dt_val.tzinfo is not None:
-            raise ValueError("Datetime values with timezone info are not supported yet.")
-
-        # For some reason, we have to cast as 'ns' first...
-        new_expr = wrap_expr(inner_pl.lit(dt_val, is_scalar=True, allow_object=False)).cast(dtype=pl.Datetime(time_unit="ns"))
+    new_expr = pl.lit(dt_val, dtype=pl.Datetime(time_unit="ns"))
     if schema_cast is not None:
         new_expr = new_expr.cast(dtype=schema_cast)
     return new_expr

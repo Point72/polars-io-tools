@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import polars as pl
 
-from .._compat import POLARS_GE_2, POLARS_HAS_COLLECT_BATCHES, POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL
+from .._compat import POLARS_GE_2, POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL
 from .base import get_parsed_expr
 from .dnf_visitor import convert_expr_to_dnf
 from .enum import DataType
@@ -572,7 +572,7 @@ def sink_delta(
         first_opts = with_mapping_description(dict(base_opts), mapping if translate_logical_types else None)
 
         first = True
-        if POLARS_HAS_COLLECT_BATCHES and chunk_size != -1:
+        if chunk_size != -1:
             for batch_df in prepared_lf.collect_batches(chunk_size=chunk_size, maintain_order=True):
                 batch_df.write_delta(
                     target,

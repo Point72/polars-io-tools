@@ -18,7 +18,6 @@ from polars.testing import assert_frame_equal
 from polars_io_tools import join_between
 from polars_io_tools._compat import (
     POLARS_ELIDES_SORTED_SORTS,
-    POLARS_HAS_COLLECT_BATCHES,
     POLARS_HAS_LAZYFRAME_RESOLVER,
     POLARS_PUSHES_ASOF_FILTERS,
 )
@@ -740,7 +739,6 @@ def test_join_between(case: JoinBetweenCase):
     assert_frame_equal(result.select(case.expected.columns).sort(case.expected.columns[0]), case.expected, check_dtypes=False)
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 def test_collect_batches_filtered_join_yields_equal():
     left = pl.LazyFrame({"id": [1, 2, 3, 4], "x": [10, 20, 30, 40]})
     right = pl.LazyFrame({"id": [1, 2, 3, 4], "y": [100, 200, 300, 400]})

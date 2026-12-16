@@ -17,9 +17,8 @@ from urllib.parse import parse_qs, urlparse
 
 import polars as pl
 import portion
-from packaging import version
 
-from .._compat import POLARS_GE_2, POLARS_HAS_COLLECT_BATCHES, POLARS_HAS_LAZYFRAME_RESOLVER, POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
+from .._compat import POLARS_GE_2, POLARS_HAS_LAZYFRAME_RESOLVER, POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
 
 log = logging.getLogger(__name__)
 
@@ -263,8 +262,7 @@ def collect_lf_in_io_source(
     if batch_size is None:
         yield lf.collect()
         return
-    use_collect_batches = POLARS_HAS_COLLECT_BATCHES and (POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN or pl.thread_pool_size() > 1)
-    if use_collect_batches:
+    if POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN or pl.thread_pool_size() > 1:
         yield from lf.collect_batches(chunk_size=batch_size, maintain_order=True)
     else:
         yield from lf.collect().iter_slices(n_rows=batch_size)
@@ -737,11 +735,11 @@ def register_io_source_with_is_pure(
     **kwargs,
 ):
     """
-    Register an io source with is_pure=True if Polars version >= 1.33.1.
+    Register an io source with is_pure=True.
 
-    Wraps `polars.io.plugins.register_io_source`, adding `is_pure=True` for
-    Polars versions that support it (1.33.1+). Optionally wraps the source
-    with `wrap_io_source_with_error_catching` for better diagnostics.
+    Wraps `polars.io.plugins.register_io_source`, adding `is_pure=True`.
+    Optionally wraps the source with `wrap_io_source_with_error_catching`
+    for better diagnostics.
 
     The collection engine decides whether pure scans are reused; ``is_pure``
     does not guarantee a single physical execution. With error catching enabled,
@@ -781,9 +779,7 @@ def register_io_source_with_is_pure(
 
     original_io_source = io_source
 
-    # Check if Polars version supports is_pure parameter (1.33.1+)
-    if version.parse(pl.__version__) >= version.parse("1.33.1"):
-        kwargs.setdefault("is_pure", True)
+    kwargs.setdefault("is_pure", True)
 
     # Resolve the identity from the *original* callable -- error-catching wraps it
     # in a generic closure that would otherwise mask distinct sources -- and use

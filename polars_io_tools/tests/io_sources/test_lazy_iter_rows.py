@@ -6,7 +6,6 @@ from dataclasses import KW_ONLY, dataclass, field
 import polars as pl
 import pytest
 
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
 from polars_io_tools.tests.helpers.cases import as_params
 
 
@@ -72,7 +71,6 @@ ROWS = [
     IterRowsCase(
         "iter_rows_maintain_order_false",
         lazy_frame=_numbered_rows(500),
-        marks=(pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="maintain_order requires Polars >= 1.34.0"),),
         iter_rows_options={"buffer_size": 100, "maintain_order": False, "named": True},
     ),
     IterRowsCase(

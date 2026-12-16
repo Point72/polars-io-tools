@@ -23,7 +23,7 @@ from hypothesis import given, note, strategies as st
 from polars.testing import assert_frame_equal
 
 import polars_io_tools as cpl
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES, POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL
+from polars_io_tools._compat import POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL
 from polars_io_tools.io_sources import delta_io
 from polars_io_tools.io_sources.delta_io import (
     _MAPPING_BLOCK_TAG,
@@ -197,7 +197,6 @@ class ChunkSizeCase:
     expect_batches: bool
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 @pytest.mark.parametrize(
     "case",
     as_params(

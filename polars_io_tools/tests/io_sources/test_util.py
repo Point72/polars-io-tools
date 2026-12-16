@@ -1099,10 +1099,7 @@ def test_helper_collect_method_at_threads_one():
         """
         import polars as pl
         from polars_io_tools.io_sources.util import collect_lf_in_io_source
-        from polars_io_tools._compat import (
-            POLARS_HAS_COLLECT_BATCHES,
-            POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN,
-        )
+        from polars_io_tools._compat import POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
 
         assert pl.thread_pool_size() == 1, pl.thread_pool_size()
 
@@ -1126,8 +1123,7 @@ def test_helper_collect_method_at_threads_one():
         chunks = list(collect_lf_in_io_source(lf, 100))
         assert sum(c.height for c in chunks) == 500
 
-        expect_batches = POLARS_HAS_COLLECT_BATCHES and POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN
-        if expect_batches:
+        if POLARS_STREAMING_SUPPORTS_NESTED_IO_PLUGIN:
             assert used["collect_batches"] == 1, ("expected collect_batches on fixed runtime", used)
         else:
             assert used["collect_batches"] == 0, ("expected iter_slices fallback on old runtime", used)
