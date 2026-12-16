@@ -17,7 +17,7 @@ from polars_io_tools.tests.helpers.cases import as_params
 deltalake = pytest.importorskip("deltalake")
 DeltaTable, write_deltalake = deltalake.DeltaTable, deltalake.write_deltalake
 
-from polars_io_tools._legacy import delta_pruning_pre_1_40  # noqa: E402 -- needs deltalake
+from polars_io_tools._legacy import delta_pruning_pre_1_40
 
 pytestmark = pytest.mark.skipif(POLARS_PRUNES_DELTA_FILES, reason="from Polars 1.40 scan_delta leaves file skipping to Polars")
 

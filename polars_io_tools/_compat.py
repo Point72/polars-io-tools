@@ -35,6 +35,11 @@ POLARS_PRUNES_DELTA_FILES = version.parse(pl.__version__) >= version.parse("1.40
 # Categorical or Enum column with a Series literal, so these features use resolvers from 2.1.0.
 POLARS_HAS_LAZYFRAME_RESOLVER = version.parse(pl.__version__) >= version.parse("2.1.0")
 
+# Polars 2.2.0 added pl.scan_database (unstable, installed with the polars[database] extra), which pushes filters,
+# columns and row limits into the SQL it sends. scan_db reads with it when called with use_polars_scan_database=True.
+# It cannot read in partitions yet (polars#30957), so it does not replace scan_db.
+POLARS_HAS_SCAN_DATABASE = version.parse(pl.__version__) >= version.parse("2.2.0")
+
 # Polars 2.1.0 pushes a filter on the on column of a join_asof to the right frame, widened by the tolerance and strategy,
 # which is what filtered_join_asof does. It also widens string and integer tolerances, and pushes a one-sided bound when
 # there is no tolerance.

@@ -128,6 +128,31 @@ setting (it affects all ODBC use in your process and reuses physical connections
 state such as temp tables can persist across them), so it is left to the caller rather than toggled
 by `scan_db`.
 
+### Reading with Polars' own database reader
+
+Polars 2.2 added `pl.scan_database` (unstable, installed with `pip install 'polars[database]'`).
+Pass `use_polars_scan_database=True` and `scan_db` hands the read to it:
+
+```python
+lf = scan_db(
+    "SELECT * FROM orders",
+    "postgresql://user@host/db",  # anything pl.scan_database accepts, not only an ODBC string
+    use_polars_scan_database=True,
+)
+```
+
+This is opt-in because the two readers differ:
+
+- Extra keyword arguments go to `pl.scan_database` (`driver`, `dialect`, `schema_overrides`,
+  `order_by`, ...) instead of to arrow-odbc, and `fetch_size` is its `batch_size`.
+- `partitions=` and `cast_map=` raise: Polars cannot read in partitions yet, and it casts after the
+  read (`schema_overrides=`) instead of in the database.
+- Polars sends fewer filters to the database. Comparisons, `is_in`, `is_between` and null checks are
+  sent; a `str.contains` with a pattern is applied by Polars after the read, where the default
+  reader sends a SQL `LIKE`.
+- `explain()` shows the SQL that will be sent. `description=` is not used, and this library's SQL
+  Server dialect fixes do not apply.
+
 ## Read from ClickHouse
 
 `scan_clickhouse` streams query results over ClickHouse's HTTP interface as Arrow IPC.

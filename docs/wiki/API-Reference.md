@@ -303,7 +303,9 @@ without materializing the whole frame.
 ### `scan_db`
 
 ```python
-scan_db(query, connection, fetch_size=10000, cast_map=None, **kwargs) -> pl.LazyFrame
+scan_db(query, connection, fetch_size=10000, cast_map=None, *, partitions=None,
+        max_partitions=512, max_concurrency=None, description=None,
+        use_polars_scan_database=False, **kwargs) -> pl.LazyFrame
 ```
 
 Run a SQL query over an ODBC `connection` string with predicate and projection pushdown.
@@ -314,6 +316,9 @@ schema, so a filter on a cast column still pushes down — for example narrowing
 `datetime` column that is logically a `date`, or a `float` id that should be an integer.
 A predicate on a cast column pushes down over its `CAST(...)`, which can affect index use;
 the impact on the query plan is backend dependent (see Reading and Writing Data).
+With `use_polars_scan_database=True` (Polars 2.2 or newer with the `polars[database]` extra) the
+read is handed to `pl.scan_database`: `**kwargs` then go to it, `partitions` and `cast_map` raise,
+and fewer filters are sent to the database (see Reading and Writing Data).
 
 ### `scan_clickhouse`
 

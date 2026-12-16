@@ -9,6 +9,7 @@ from typing import Any
 
 import polars as pl
 
+from .._compat import POLARS_HAS_SCAN_DATABASE
 from .partitions import Partitioner, ReadPartition, as_partition_list, retained_columns
 from .util import optional_deps_error, register_io_source_with_is_pure
 
@@ -218,6 +219,28 @@ def get_schema_from_query_odbc(
         raise ValueError(f"Could not determine schema for query: {query}, with error: {e}") from e
 
 
+def _scan_database_with_polars(
+    query: str,
+    connection: Any,
+    *,
+    fetch_size: int,
+    cast_map: dict[str, Any] | None,
+    partitions: "Partitioner | Iterable[ReadPartition] | None",
+    kwargs: dict[str, Any],
+) -> pl.LazyFrame:
+    """``scan_db(..., use_polars_scan_database=True)``: read with ``pl.scan_database`` instead of this module's reader."""
+    if not POLARS_HAS_SCAN_DATABASE:
+        raise ValueError(f"use_polars_scan_database=True needs Polars 2.2 or newer, which has pl.scan_database; this is Polars {pl.__version__}.")
+    if partitions is not None:
+        raise ValueError("use_polars_scan_database=True cannot be combined with `partitions`: pl.scan_database does not read in partitions yet.")
+    if cast_map:
+        raise ValueError(
+            "use_polars_scan_database=True cannot be combined with `cast_map`, which casts in the database. Pass `schema_overrides=` "
+            "instead: pl.scan_database casts those columns after the read, and filters on them then stay in Polars."
+        )
+    return pl.scan_database(query, connection, **{"batch_size": fetch_size, **kwargs})
+
+
 def scan_db(
     query: str,
     connection: str,
@@ -228,6 +251,7 @@ def scan_db(
     max_partitions: int = 512,
     max_concurrency: int | None = None,
     description: str | None = None,
+    use_polars_scan_database: bool = False,
     **kwargs,
 ) -> pl.LazyFrame:
     """
@@ -285,11 +309,27 @@ def scan_db(
             self-throttles in fan-out clusters that pin ``POLARS_MAX_THREADS=1``). Use it to throttle \
             *below* that on a shared server. None means use the full budget.
         description: Optional free-form description of this source instance, attached to its OpenTelemetry span (``explain_detail``).
+        use_polars_scan_database (bool, default False): When ``True``, the query is read by ``pl.scan_database`` \
+            (Polars 2.2 or newer with the ``polars[database]`` extra; unstable in Polars) instead of by this function's \
+            own reader, and its LazyFrame is returned as is. Compared with the default reader:
+
+            - ``connection`` can be anything ``pl.scan_database`` accepts (a URI, an ODBC connection string, a \
+              SQLAlchemy engine, ...), and no ODBC driver is needed for databases Polars reads with another driver.
+            - ``**kwargs`` go to ``pl.scan_database`` (``driver``, ``dialect``, ``schema_overrides``, ``order_by``, \
+              ...) instead of to arrow-odbc, and ``fetch_size`` is its ``batch_size``.
+            - ``partitions`` and ``cast_map`` raise ``ValueError``: Polars cannot read in partitions yet, and it casts \
+              after the read (``schema_overrides``) instead of in the database.
+            - Polars pushes fewer filters to the database. For example a ``str.contains`` with a pattern is applied \
+              by Polars after the read, where the default reader sends a SQL ``LIKE``.
+            - ``explain()`` shows the SQL that will be sent. ``description`` is not used, and the SQL dialect \
+              fixes of this library (SQL Server) do not apply.
         **kwargs: Additional arguments for the database connector
 
     Returns:
         pl.LazyFrame: A Polars LazyFrame with predicate pushdown support
     """
+    if use_polars_scan_database:
+        return _scan_database_with_polars(query, connection, fetch_size=fetch_size, cast_map=cast_map, partitions=partitions, kwargs=kwargs)
 
     conn_string = connection if isinstance(connection, str) else str(connection)
 

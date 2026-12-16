@@ -1132,3 +1132,13 @@ def test_partition_guard_ast_detection(dialect_query, case: PartitionGuardCase):
     parsed = parse_one(case.query, dialect=dialect_query)
     assert lazy_sql_reader._partition_unsafe_clause(parsed) == case.unsafe
     assert lazy_sql_reader._has_top_level_order(parsed) == case.order
+
+
+def test_scan_db_does_not_read_with_scan_database_by_default(fake_database, monkeypatch):
+    """Without ``use_polars_scan_database=True`` the read stays with this library's reader on every Polars version."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("scan_db read with pl.scan_database")
+
+    monkeypatch.setattr(pl, "scan_database", fail, raising=False)
+    assert cpl.scan_db("SELECT item_id FROM SampleA", "fake_connection_string").collect().height == bond_holidays_df().height
