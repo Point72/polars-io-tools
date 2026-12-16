@@ -411,17 +411,18 @@ def sink_delta(
     translate_logical_types: bool = True,
     chunk_size: int | None = None,
     aws_profile: str | None = None,
+    use_polars_sink: bool = False,
 ) -> Any:
     """
     Write a LazyFrame to a Delta table with logical type translation.
 
-    Polars does not have a ``sink_delta`` function for LazyFrames - only
-    ``DataFrame.write_delta`` for eager DataFrames. This function provides
-    LazyFrame support and adds transparent handling for logical types that
-    Delta Lake does not natively support (``Datetime[ns/ms]``, ``Duration``,
-    ``Time``). These types are converted to integers for storage and a mapping
-    is embedded in the Delta table metadata for recovery on read via
-    ``cpl.scan_delta``.
+    Adds to ``polars.LazyFrame.sink_delta`` transparent handling for logical
+    types that Delta Lake does not natively support (``Datetime[ns/ms]``,
+    ``Duration``, ``Time``). These types are converted to integers for storage
+    and a mapping is embedded in the Delta table metadata for recovery on read
+    via ``cpl.scan_delta``. By default it also writes the rows in the order of
+    the query, which ``polars.LazyFrame.sink_delta`` does not
+    (see ``use_polars_sink``).
 
     Note: ``Datetime[us]`` is natively supported by Delta Lake and is written
     without translation.
@@ -470,16 +471,26 @@ def sink_delta(
         aws_profile: **polars-io-tools extension.** AWS profile name to use for S3 storage options
             when a credential_provider is not explicitly provided. Helps populate
             endpoint URLs and other S3-specific configuration.
+        use_polars_sink: **polars-io-tools extension.** When ``True``, the frame is written by
+            ``polars.LazyFrame.sink_delta`` (unstable in Polars) after the logical types are
+            translated. Compared with the default writer:
+
+            - The rows are **not** written in the order of the query (Polars >= 1.40),
+              so a sorted query does not give sorted files.
+            - Every mode is one streaming write and one commit, including ``'overwrite'``
+              and ``'merge'``, which the default writer collects in memory first, and
+              ``'append'``, for which the default writer makes one commit per batch.
+            - ``chunk_size`` cannot be set.
 
     Returns:
         deltalake.TableMerger or None: Returns a ``TableMerger`` for ``mode='merge'`` (to chain merge operations),
             ``None`` otherwise.
 
     Notes:
-        **Why sink_delta?** Polars only provides ``DataFrame.write_delta`` which
-        requires collecting the entire LazyFrame into memory first. This function
-        accepts LazyFrames directly and can use ``collect_batches`` for streaming
-        writes when ``chunk_size`` is set.
+        **Why sink_delta?** ``polars.LazyFrame.sink_delta`` (Polars >= 1.37) does not
+        translate ``Datetime[ns/ms]``, ``Duration`` or ``Time`` columns, and from
+        Polars 1.40 it does not keep the row order of the query. This function does
+        both, writing an append in ordered batches with ``collect_batches``.
 
         **Logical type mapping**: A mapping is embedded in the Delta table metadata
         description (delimited by ``[cpl.mapping:begin]`` and ``[cpl.mapping:end]``).
@@ -507,11 +518,17 @@ def sink_delta(
 
         >>> cpl.sink_delta(lf, "/path/to/delta-table/", mode="append", chunk_size=10000)  # doctest: +SKIP
 
+        One streaming write by Polars, when the row order does not matter:
+
+        >>> cpl.sink_delta(lf, "/path/to/delta-table/", mode="append", use_polars_sink=True)  # doctest: +SKIP
+
         Write to S3 with AWS profile:
 
         >>> cpl.sink_delta(lf, "s3://bucket/delta-table/", mode="overwrite", aws_profile="my-profile")  # doctest: +SKIP
 
     See Also:
+        polars.LazyFrame.sink_delta : Polars' native Delta writer for LazyFrames
+            (https://docs.pola.rs/api/python/stable/reference/api/polars.LazyFrame.sink_delta.html).
         polars.DataFrame.write_delta : Polars' native Delta writer for DataFrames
             (https://docs.pola.rs/api/python/stable/reference/api/polars.DataFrame.write_delta.html).
         scan_delta : Read a Delta table with logical type translation.
@@ -537,6 +554,21 @@ def sink_delta(
         os.makedirs(target_str, exist_ok=True)
 
     prepared_lf = lf.select(exprs)
+
+    if use_polars_sink:
+        if chunk_size is not None:
+            raise ValueError("chunk_size cannot be set with use_polars_sink=True: Polars writes the frame as one stream")
+        delta_opts = dict(delta_write_options or {})
+        if overwrite_schema:
+            delta_opts.setdefault("schema_mode", "overwrite")
+        return prepared_lf.sink_delta(
+            target,
+            mode=mode,
+            storage_options=polars_opts,
+            credential_provider=credential_provider,
+            delta_write_options=with_mapping_description(delta_opts, mapping),
+            delta_merge_options=delta_merge_options,
+        )
 
     # Overwrite writes as a single batch to avoid stream issues
     if mode == "merge":

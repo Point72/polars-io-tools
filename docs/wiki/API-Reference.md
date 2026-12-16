@@ -269,13 +269,15 @@ prefer [Polars Cloud](https://docs.cloud.pola.rs/polars-cloud/).
 lf.piot.sink_delta(target, *, mode="error", overwrite_schema=None, storage_options=None,
                    credential_provider="auto", delta_write_options=None,
                    delta_merge_options=None, translate_logical_types=True,
-                   chunk_size=None, aws_profile=None)
+                   chunk_size=None, aws_profile=None, use_polars_sink=False)
 ```
 
 Write the LazyFrame to a Delta Lake table. `mode` is `"error"`, `"append"`, `"overwrite"`,
 `"ignore"`, or `"merge"`. With `translate_logical_types=True`, types Delta cannot store
 natively (`Datetime[ns/ms]`, `Duration`, `Time`) are converted to integers and recorded in
-table metadata for recovery by `scan_delta`.
+table metadata for recovery by `scan_delta`. With `use_polars_sink=True`, the converted
+frame is written by Polars' `LazyFrame.sink_delta`: one streaming write and one commit in
+every mode, without keeping the row order of the query.
 
 ### `sink_clickhouse`
 

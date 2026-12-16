@@ -225,6 +225,88 @@ def test_delta_chunk_size_controls_collect_batches(tmp_path, case: ChunkSizeCase
     assert_frame_equal(cpl.scan_delta(path).collect(), pl.concat([SAMPLE, SAMPLE]), check_row_order=False)
 
 
+def test_sink_delta_writes_a_sorted_query_as_sorted_files(tmp_path):
+    """The default writer keeps the row order of the query, which ``polars.LazyFrame.sink_delta`` does not."""
+    path = str(tmp_path / "t")
+    rows = pl.LazyFrame({"k": pl.int_range(200_000, eager=True).reverse()})
+    cpl.sink_delta(rows.sort("k"), path, mode="append", chunk_size=50_000)
+    files = [pl.read_parquet(uri)["k"] for uri in DeltaTable(path).file_uris()]
+    assert sum(len(f) for f in files) == 200_000
+    assert all(f.is_sorted() for f in files)
+
+
+EXISTING = SAMPLE.head(2)
+
+
+@dataclass(frozen=True)
+class PolarsSinkCase:
+    """A write of ``SAMPLE`` with ``use_polars_sink=True``, to a new table or to one that holds ``EXISTING``."""
+
+    id: str
+    _: KW_ONLY
+    mode: str
+    table_exists: bool
+    expected: pl.DataFrame
+    commits: int = 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    as_params(
+        [
+            PolarsSinkCase("error_creates_the_table", mode="error", table_exists=False, expected=SAMPLE),
+            PolarsSinkCase("overwrite_replaces_the_rows", mode="overwrite", table_exists=True, expected=SAMPLE),
+            PolarsSinkCase("append_adds_the_rows", mode="append", table_exists=True, expected=pl.concat([EXISTING, SAMPLE])),
+            PolarsSinkCase("ignore_leaves_the_table", mode="ignore", table_exists=True, expected=EXISTING, commits=0),
+        ]
+    ),
+)
+def test_use_polars_sink_writes_with_the_polars_sink_in_one_commit(tmp_path, case: PolarsSinkCase):
+    path = str(tmp_path / "t")
+    version_before = -1
+    if case.table_exists:
+        cpl.sink_delta(EXISTING.lazy(), path, mode="overwrite")
+        version_before = DeltaTable(path).version()
+    original = pl.LazyFrame.sink_delta
+    called = []
+
+    def detecting(self, *args, **kwargs):
+        called.append(True)
+        return original(self, *args, **kwargs)
+
+    with patch.object(pl.LazyFrame, "sink_delta", detecting):
+        assert cpl.sink_delta(SAMPLE.lazy(), path, mode=case.mode, use_polars_sink=True) is None
+    assert called
+    assert_frame_equal(cpl.scan_delta(path).collect(), case.expected, check_row_order=False)
+    assert _description_mapping(path) == SAMPLE_MAPPING
+    assert DeltaTable(path).version() == version_before + case.commits
+
+
+def test_sink_delta_does_not_use_the_polars_sink_by_default(tmp_path):
+    with patch.object(pl.LazyFrame, "sink_delta", side_effect=AssertionError("the polars sink was called")):
+        cpl.sink_delta(SAMPLE.lazy(), str(tmp_path / "t"), mode="append")
+
+
+def test_use_polars_sink_merges_the_translated_rows(tmp_path):
+    path = str(tmp_path / "t")
+    cpl.sink_delta(EXISTING.lazy(), path, mode="overwrite")
+    merger = cpl.sink_delta(
+        SAMPLE.with_columns(pl.col("value") + 1).lazy(),
+        path,
+        mode="merge",
+        use_polars_sink=True,
+        delta_merge_options={"predicate": "s.ts = t.ts", "source_alias": "s", "target_alias": "t"},
+    )
+    merger.when_matched_update_all().when_not_matched_insert_all().execute()
+    assert_frame_equal(cpl.scan_delta(path).collect(), SAMPLE.with_columns(pl.col("value") + 1), check_row_order=False)
+    assert _description_mapping(path) == SAMPLE_MAPPING
+
+
+def test_use_polars_sink_rejects_a_chunk_size(tmp_path):
+    with pytest.raises(ValueError, match="chunk_size cannot be set with use_polars_sink=True"):
+        cpl.sink_delta(SAMPLE.lazy(), str(tmp_path / "t"), mode="append", use_polars_sink=True, chunk_size=2)
+
+
 def test_scan_delta_invalid_block_raises(tmp_path):
     path = str(tmp_path / "t")
     pl.DataFrame({"x": [1, 2, 3]}).write_delta(

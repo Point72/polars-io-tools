@@ -210,9 +210,10 @@ pl_frame = from_narwhals(some_narwhals_frame)
 
 ## Write a LazyFrame to Delta Lake
 
-Polars only offers `DataFrame.write_delta` for eager frames. `sink_delta` writes a
-`LazyFrame` and handles the same logical types `scan_delta` recovers, converting them to
-integers for storage and embedding a mapping in the table metadata.
+`sink_delta` writes a `LazyFrame` and handles the same logical types `scan_delta`
+recovers, converting them to integers for storage and embedding a mapping in the table
+metadata. Unlike Polars' own `LazyFrame.sink_delta`, it writes the rows in the order of
+the query.
 
 ```python
 lf = pl.LazyFrame({"id": [1, 2], "ts": [pl.datetime(2024, 1, 1), pl.datetime(2024, 1, 2)]})
@@ -223,6 +224,16 @@ lf.piot.sink_delta("s3://bucket/path/to/table", mode="overwrite")
 `mode` accepts `"error"` (default), `"append"`, `"overwrite"`, `"ignore"`, and `"merge"`.
 For large frames, pass `chunk_size=` to write in streaming batches (for `append`,
 `error`, and `ignore` modes).
+
+When the row order does not matter, `use_polars_sink=True` hands the write to Polars'
+`LazyFrame.sink_delta` after the logical types are converted. Every mode is then one
+streaming write and one commit (the default writer makes one commit per batch for an
+append, and collects the frame in memory for `overwrite` and `merge`), but a sorted query
+no longer gives sorted files, and `chunk_size` cannot be set.
+
+```python
+lf.piot.sink_delta("s3://bucket/path/to/table", mode="append", use_polars_sink=True)
+```
 
 ## Write a LazyFrame to ClickHouse
 
