@@ -99,7 +99,10 @@ class _NWBuilder(ExprVisitor[Any | None]):
             return self.schema.get(node.name)
         if isinstance(node, CastNode):
             return node.dtype
-        dtype = pl.select(node.expr).to_series().dtype
+        if node.expr is None:
+            dtype = node.dtype if isinstance(node, LiteralNode) else None
+        else:
+            dtype = pl.select(node.expr).to_series().dtype
         return dtype.inner if isinstance(dtype, pl.List) else dtype
 
     def visit_alias(self, node: AliasNode):

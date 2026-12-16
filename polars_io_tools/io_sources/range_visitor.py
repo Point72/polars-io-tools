@@ -20,6 +20,7 @@ from .base import (
     ExprVisitor,
     FunctionNode,
     TernaryNode,
+    _literal_series,
     get_parsed_expr,
     has_exact_value,
 )
@@ -97,9 +98,9 @@ def _extract_column(node: BaseExprNode) -> tuple[str | None, datetime.timedelta]
     """
     floor = datetime.timedelta(0)
     cur = node
-    while len(cur.expr.meta.root_names()) == 1:
+    while len(cur.root_names()) == 1:
         if isinstance(cur, ColumnNode):
-            return cur.expr.meta.root_names()[0], floor
+            return cur.root_names()[0], floor
         if isinstance(cur, FunctionNode) and cur.function_type == TemporalFunctionType.DATE and len(cur.inputs) == 1:
             floor, cur = _DAY, cur.inputs[0]
         elif isinstance(cur, CastNode) and cur.dtype == pl.Date:
@@ -228,7 +229,7 @@ class IntervalVisitor(ExprVisitor[Interval]):
         Visit binary expressions (comparisons, logical operations).
         """
         # Skip if not related to our column
-        if self.target_column not in node.expr.meta.root_names():
+        if self.target_column not in node.root_names():
             return
 
         if node.op.is_comparison():
@@ -311,7 +312,7 @@ class IntervalVisitor(ExprVisitor[Interval]):
         """
         Visit function nodes (IS_BETWEEN, IS_IN).
         """
-        if self.target_column not in node.expr.meta.root_names():
+        if self.target_column not in node.root_names():
             return
 
         if not isinstance(node.function_type, BooleanFunctionType):
@@ -372,7 +373,9 @@ class IntervalVisitor(ExprVisitor[Interval]):
                 return
             # Per-member exactness, aligned with ``values``: a sub-microsecond nanosecond member widens to its
             # enclosing microsecond window (like an equality) instead of forcing the whole membership to be dropped.
-            series = pl.select(node.inputs[1].expr).to_series()
+            series = _literal_series(node.inputs[1])
+            if series is None:
+                return
             if isinstance(series.dtype, pl.List):
                 if len(series) != 1:
                     return
@@ -403,7 +406,7 @@ class IntervalVisitor(ExprVisitor[Interval]):
         """
         Visit ternary expressions (when/then/otherwise).
         """
-        if self.target_column not in node.expr.meta.root_names():
+        if self.target_column not in node.root_names():
             return
 
         # For simplicity, we currently ignore the restrictions in the predicate.
@@ -421,7 +424,7 @@ class IntervalVisitor(ExprVisitor[Interval]):
 
     def visit_cast(self, node: CastNode) -> None:
         """Handle cast expressions."""
-        if self.target_column not in node.expr.meta.root_names():
+        if self.target_column not in node.root_names():
             return
         if node.dtype == pl.Boolean:
             # If casting to boolean, process the underlying expression
