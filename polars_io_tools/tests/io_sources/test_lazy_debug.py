@@ -7,7 +7,7 @@ import pytest
 from polars.testing import assert_frame_equal
 
 import polars_io_tools.io_sources  # noqa: F401
-from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS
 from polars_io_tools.io_sources.sortedness import known_sorted
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars, assert_translated_text
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
@@ -66,7 +66,6 @@ def test_debug_logs_per_use_by_default(caplog):
     assert caplog.text.count("debug called with") == 2
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 def test_collect_batches_lazy_debug_yields_equal():
     base = pl.LazyFrame({"a": [1, 2, 3, 4, 5]})
     lf = base.piot.debug()

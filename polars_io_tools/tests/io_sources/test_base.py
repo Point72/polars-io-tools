@@ -8,7 +8,7 @@ import json
 import math
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import polars as pl
 import pytest
@@ -44,7 +44,6 @@ from polars_io_tools.io_sources.enum import (
 )
 from polars_io_tools.tests.helpers.cases import as_params
 from polars_io_tools.tests.helpers.node_shapes import NodeShape, match_shape
-from polars_io_tools.tests.helpers.polars_versions import polars_has
 
 
 def member_of(enum: type) -> callable:
@@ -74,13 +73,6 @@ _NOON_JAN_1_2023 = datetime(2023, 1, 1, 12)
 _IS_BETWEEN_INPUTS = [column_shape("value"), literal_shape(1), literal_shape(10)]
 
 
-def _datetime_literal_shape() -> NodeShape:
-    if polars_has("datetime_literal_unwrapped"):
-        return literal_shape(_NOON_JAN_1_2023)
-    # Older Polars wraps the literal in a cast to the naive dtype.
-    return NodeShape(CastNode, input=NodeShape(BaseExprNode, value=_NOON_JAN_1_2023.replace(tzinfo=UTC)))
-
-
 @dataclass(frozen=True)
 class ParseCase:
     """An expression and the tree it parses into."""
@@ -103,14 +95,10 @@ PARSE_CASES = [
     ParseCase("special_literals-nan", expr=pl.lit(float("nan")), shape=literal_shape(math.isnan)),
     ParseCase("special_literals-inf", expr=pl.lit(float("inf")), shape=literal_shape(float("inf"))),
     ParseCase("special_literals-neg_inf", expr=pl.lit(float("-inf")), shape=literal_shape(float("-inf"))),
-    ParseCase("date_time_literals_parsed-datetime", expr=pl.lit(_NOON_JAN_1_2023), shape=_datetime_literal_shape()),
+    ParseCase("date_time_literals_parsed-datetime", expr=pl.lit(_NOON_JAN_1_2023), shape=literal_shape(_NOON_JAN_1_2023)),
     ParseCase("date_time_literals_parsed-date", expr=pl.lit(date(2023, 1, 1)), shape=literal_shape(date(2023, 1, 1))),
     ParseCase("date_time_literals_parsed-time", expr=pl.lit(time(12, 30, 45)), shape=literal_shape(time(12, 30, 45))),
-    ParseCase(
-        "complex_literals-dict",
-        expr=pl.lit({"a": 1, "b": 2}),
-        shape=literal_shape({"a": 1, "b": 2}) if polars_has("struct_literal_parsed") else NodeShape(ErrorNode),
-    ),
+    ParseCase("complex_literals-dict", expr=pl.lit({"a": 1, "b": 2}), shape=literal_shape({"a": 1, "b": 2})),
     ParseCase("complex_literals-nested_list", expr=pl.lit([[1, 2], [3, 4]]), shape=literal_shape([[1, 2], [3, 4]])),
     ParseCase("value_property_on_different_node_types-column", expr=pl.col("x"), shape=NodeShape(ColumnNode, value=None, can_extract_literal=False)),
     ParseCase(
@@ -159,12 +147,6 @@ PARSE_CASES = [
     ],
     ParseCase("parse_all_logical_operators-and", expr=(pl.col("a") > 5) & (pl.col("b") < 10), shape=NodeShape(BinaryExprNode, op=OperatorType.AND)),
     ParseCase("parse_all_logical_operators-or", expr=(pl.col("a") > 5) | (pl.col("b") < 10), shape=NodeShape(BinaryExprNode, op=OperatorType.OR)),
-    ParseCase(
-        "nested_alias",
-        expr=pl.col("a").alias("b").alias("c"),
-        shape=NodeShape(AliasNode, name="c", input=NodeShape(AliasNode, name="b", input=column_shape("a"))),
-        marks=(pytest.mark.skipif(polars_has("nested_alias_dropped"), reason="meta.pop() drops a nested alias"),),
-    ),
     # functions
     ParseCase(
         "parse_string_function-contains",
@@ -347,15 +329,10 @@ def test_parse_long_addition_chain(case: AdditionChainCase):
     (literal_shape(0) if case.first == 0 else column_shape("val")).match(node)
 
 
-def test_list_eval_is_an_error_node_until_polars_serializes_it():
+def test_list_eval_serializes_as_an_eval_node():
     expr = pl.col("list_column").list.eval(pl.element() > 0)
-    if not polars_has("list_eval_serializes"):
-        node = get_parsed_expr(expr)
-        assert isinstance(node, ErrorNode)
-        assert "serialization not supported for this 'opaque' function" in node.error
-    else:
-        val_dict = json.loads(expr.meta.serialize(format="json"))
-        assert len(val_dict) == 1 and "Eval" in val_dict
+    val_dict = json.loads(expr.meta.serialize(format="json"))
+    assert len(val_dict) == 1 and "Eval" in val_dict
 
 
 class ExampleTestVisitor(ExprVisitor[list[str]]):

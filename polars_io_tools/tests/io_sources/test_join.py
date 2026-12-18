@@ -18,7 +18,6 @@ from polars.testing import assert_frame_equal
 from polars_io_tools import join_between
 from polars_io_tools._compat import (
     POLARS_ELIDES_SORTED_SORTS,
-    POLARS_HAS_COLLECT_BATCHES,
     POLARS_HAS_LAZYFRAME_RESOLVER,
     POLARS_PUSHES_ASOF_FILTERS,
 )
@@ -87,7 +86,6 @@ class FilteredJoinCase:
     # a right column -> the condition the right source's filter must hold on it (see ``assert_right_receives``); None
     # checks nothing
     right_receives: dict | None = None
-    right_not_read: bool = False
     # the filter holds no condition other than those of ``right_receives``
     only_these_conditions: bool = True
     # applied to the joined frame before the comparison
@@ -103,18 +101,6 @@ FILTERED_JOINS = [
         join_arguments={"on": "ham", "maintain_order": "left"},
         right_receives={"ham": ["a", "b", "c"]},
     ),
-    *[
-        FilteredJoinCase(
-            f"filtered_join_basic_no_results_left_side-{how}",
-            left=LEFT_FOO_BAR_HAM,
-            right=RIGHT_APPLE_HAM_BAR_FOO2.with_columns(bar=pl.Series(["a", "b", "d"])),
-            join_arguments={"on": "ham", "how": how, "maintain_order": "left"},
-            right_not_read=True,
-            query=lambda lf: lf.filter(pl.col("ham") == "d"),
-            marks=(pytest.mark.skipif(polars_has("pushes_join_filters"), reason="Polars pushes the filter to the right source itself"),),
-        )
-        for how in ("inner", "left")
-    ],
     FilteredJoinCase(
         "filtered_join_single_filter_value",
         left=LEFT_FOO_BAR_HAM.head(1),
@@ -265,17 +251,13 @@ def test_filtered_join(case: FilteredJoinCase):
     assert_matches_plain_polars(
         query(case.left.lazy().piot.filtered_join(right_source, **case.join_arguments)), reference, None, check_row_order=row_order
     )
-    if case.right_not_read:
-        assert not seen, seen
-    elif case.right_receives is not None:
+    if case.right_receives is not None:
         assert_right_receives(seen, case.right_receives, case.only_these_conditions)
 
 
 @pytest.mark.parametrize("how", ["inner", "left"])
 def test_filtered_join_complex_workflow(how):
     """Only the join keys and the filter on the right column reach the right source, not the filters on derived columns."""
-    if how == "left" and not polars_has("rewrites_filtered_left_join_as_inner"):
-        pytest.skip("Polars before 1.32 does not rewrite this left join as an inner join, so only the keys are pushed")
     left, right_df = pl.DataFrame({"id": [1, 2, 3, 4], "value": [10, 20, 30, 40]}), pl.DataFrame({"id": [1, 2, 3, 5], "multiplier": [2, 3, 4, 5]})
     seen = []
 
@@ -740,7 +722,6 @@ def test_join_between(case: JoinBetweenCase):
     assert_frame_equal(result.select(case.expected.columns).sort(case.expected.columns[0]), case.expected, check_dtypes=False)
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 def test_collect_batches_filtered_join_yields_equal():
     left = pl.LazyFrame({"id": [1, 2, 3, 4], "x": [10, 20, 30, 40]})
     right = pl.LazyFrame({"id": [1, 2, 3, 4], "y": [100, 200, 300, 400]})

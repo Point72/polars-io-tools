@@ -3,7 +3,6 @@ import logging
 
 import polars as pl
 
-from .._compat import POLARS_HAS_COLLECT_BATCHES
 from .util import optional_deps_error
 
 try:
@@ -88,7 +87,7 @@ def sink_clickhouse(
         params (dict): HTTP query parameters forwarded to every request. Typically includes
             ``user``, ``password``, and ``database``.
         chunk_size (int or None, default None): When set, collect and POST data in batches of this many rows instead
-            of materializing the entire LazyFrame at once. Requires Polars >= 1.34.0.
+            of materializing the entire LazyFrame at once.
             Batched writes are **not** transactional; a failure mid-stream may leave
             partial data in the table.
 
@@ -99,7 +98,7 @@ def sink_clickhouse(
     lf = _prepare_for_clickhouse(lf)
 
     #  Write data
-    if POLARS_HAS_COLLECT_BATCHES and chunk_size is not None and chunk_size != -1:
+    if chunk_size is not None and chunk_size != -1:
         for batch_df in lf.collect_batches(chunk_size=chunk_size, maintain_order=True):
             arrow_table = batch_df.to_arrow()
             _write_arrow_to_clickhouse(table, arrow_table, url, params)
