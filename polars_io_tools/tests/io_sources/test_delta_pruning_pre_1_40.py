@@ -12,12 +12,13 @@ import pytest
 
 import polars_io_tools as cpl
 from polars_io_tools._compat import POLARS_PRUNES_DELTA_FILES
-from polars_io_tools.tests.helpers.cases import as_params
+from polars_io_tools.tests.helpers.cases import NEW_YORK, as_params
 
 deltalake = pytest.importorskip("deltalake")
 DeltaTable, write_deltalake = deltalake.DeltaTable, deltalake.write_deltalake
 
 from polars_io_tools._legacy import delta_pruning_pre_1_40
+from polars_io_tools.io_sources.delta_io import _read_mapping_from_delta_configuration
 
 pytestmark = pytest.mark.skipif(POLARS_PRUNES_DELTA_FILES, reason="from Polars 1.40 scan_delta leaves file skipping to Polars")
 
@@ -90,3 +91,17 @@ def test_delta_partition_pushdown_datetime_mapped_eq_prunes_uris(tmp_path):
         dt, pl.col("ts") == pl.lit(start + timedelta(seconds=1)).cast(pl.Datetime("ns")), mapping=None
     )
     assert 1 <= len(pruned) < len(dt.file_uris())
+
+
+@pytest.mark.parametrize("zone", ["UTC", NEW_YORK], ids=["utc", "ny"])
+@pytest.mark.parametrize("unit", ["ns", "us", "ms"])
+def test_delta_partition_pushdown_zoned_datetime_eq_prunes_uris(tmp_path, unit, zone):
+    """An equality on a datetime partition column with a time zone lists only the matching partition's files."""
+    path = str(tmp_path / "t")
+    ts = pl.Series([datetime(2024, 1, 15, 9 + hour, 30) for hour in range(4)]).cast(pl.Datetime(unit)).dt.replace_time_zone(zone)
+    cpl.sink_delta(pl.LazyFrame({"ts": ts, "v": range(4)}), path, delta_write_options={"partition_by": ["ts"]})
+    dt = DeltaTable(path)
+    pruned = delta_pruning_pre_1_40._get_partition_uris(
+        dt, pl.col("ts") == pl.lit(ts[2], dtype=pl.Datetime(unit, zone)), _read_mapping_from_delta_configuration(dt)
+    )
+    assert len(dt.file_uris()) == 4 and len(pruned) == 1

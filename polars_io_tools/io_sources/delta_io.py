@@ -87,18 +87,20 @@ def infer_logical_mapping(schema: dict[str, pl.DataType]) -> dict[str, pl.DataTy
 
     For temporal types (Datetime, Duration, Time) in the provided schema,
     returns a mapping from column name to the logical `pl.DataType` that should
-    be exposed by readers/writers.
+    be exposed by readers/writers. A Datetime keeps its time zone.
 
-    Non-temporal types are omitted.
+    Non-temporal types are omitted, and so is a microsecond Datetime without a
+    time zone or in UTC, which Delta stores as it is.
     """
     mapping: dict[str, pl.DataType] = {}
     for name, dt in schema.items():
         base = DataType.from_polars_dtype(dt)
         if base == DataType.DATETIME:
             unit: Literal["ns", "us", "ms"] | None = getattr(dt, "time_unit", None)
-            # Delta supports microseconds natively; skip mapping for us
-            if unit != "us" and unit is not None:
-                mapping[name] = pl.Datetime(unit)
+            time_zone: str | None = getattr(dt, "time_zone", None)
+            # Delta stores microseconds natively, and a zoned timestamp in UTC: any other unit or zone is read back from the mapping
+            if unit is not None and (unit != "us" or time_zone not in (None, "UTC")):
+                mapping[name] = pl.Datetime(unit, time_zone)
         elif base == DataType.DURATION:
             unit = getattr(dt, "time_unit", None)
             # Always map durations to integer counts for storage (including 'us')
@@ -190,7 +192,9 @@ def sink_delta(
     (see ``use_polars_sink``).
 
     Note: ``Datetime[us]`` is natively supported by Delta Lake and is written
-    without translation.
+    without translation. Delta stores a timestamp with a time zone in UTC, so the
+    time zone of a ``Datetime`` column of any unit is recorded in the mapping, and
+    ``cpl.scan_delta`` reads the column back in its time zone.
 
     Args:
         lf: The LazyFrame to write.
