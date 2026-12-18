@@ -276,6 +276,15 @@ def test_metadata_roundtrip(mapping):
     }
 
 
+def test_metadata_roundtrip_of_nested_dtypes():
+    """A List or Struct column is recovered from the dtype it is stored as."""
+    nested = pl.List(pl.Struct({"t": pl.Datetime("ns", "America/New_York"), "d": pl.Duration("ms"), "x": pl.Float64}))
+    mapping = {"ts": pl.Datetime("ms"), "n": nested}
+    meta = mapping_to_metadata(mapping)
+    assert metadata_to_mapping(meta, {"ts": pl.Int64(), "n": pl.List(pl.Struct({"t": pl.Int64, "d": pl.Int64, "x": pl.Float64}))}) == mapping
+    assert metadata_to_mapping(meta) == {"ts": pl.Datetime("ms")}
+
+
 @pytest.mark.parametrize(
     "dtype", [pl.Date, pl.Decimal(10, 2), pl.Categorical, pl.Enum(["a"]), pl.Int8], ids=["Date", "decimal", "Categorical", "enum", "Int8"]
 )

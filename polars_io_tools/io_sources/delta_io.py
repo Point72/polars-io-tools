@@ -69,7 +69,7 @@ def _read_mapping_from_delta_configuration(
             meta_bytes = base64.b64decode(payload, validate=True)
     if meta_bytes is None:
         return None
-    mapping = metadata_to_mapping(meta_bytes)
+    mapping = metadata_to_mapping(meta_bytes, pl.Schema(dt.schema()))
     return mapping
 
 
@@ -320,6 +320,21 @@ def _get_partition_uris(dt: Any, predicate: pl.Expr | None, mapping: dict[str, p
     return res
 
 
+def _stored_dtype(dt: pl.DataType) -> pl.DataType:
+    """The dtype a List or Struct column of ``dt`` is stored as: the temporal types inside it that Delta cannot store become integers."""
+    if isinstance(dt, pl.List):
+        return pl.List(_stored_dtype(dt.inner))
+    if isinstance(dt, pl.Struct):
+        return pl.Struct([pl.Field(field.name, _stored_dtype(field.dtype)) for field in dt.fields])
+    if isinstance(dt, pl.Datetime):
+        if dt.time_unit != "us":
+            return pl.Int64()
+        return dt if dt.time_zone is None else pl.Datetime("us", "UTC")
+    if isinstance(dt, pl.Duration) or dt == pl.Time:
+        return pl.Int64()
+    return dt
+
+
 def infer_logical_mapping(schema: dict[str, pl.DataType]) -> dict[str, pl.DataType]:
     """Construct a logical-type mapping from a Polars schema.
 
@@ -346,6 +361,8 @@ def infer_logical_mapping(schema: dict[str, pl.DataType]) -> dict[str, pl.DataTy
                 mapping[name] = pl.Duration(unit)  # type: ignore[arg-type]
         elif base == DataType.TIME:
             mapping[name] = pl.Time()
+        elif isinstance(dt, (pl.List, pl.Struct)) and _stored_dtype(dt) != dt:
+            mapping[name] = dt
     return mapping
 
 
@@ -385,6 +402,8 @@ def build_delta_write_exprs(
         elif (dt == pl.Time) or isinstance(dt, pl.Time):
             expr = pl.col(name_).cast(pl.Time, strict=False).cast(pl.Int64).alias(name_)
             exprs.append(expr)
+        elif isinstance(dt, (pl.List, pl.Struct)):
+            exprs.append(pl.col(name_).cast(_stored_dtype(dt)).alias(name_))
         else:
             exprs.append(pl.col(name_).cast(dt, strict=False).alias(name_))
     return exprs

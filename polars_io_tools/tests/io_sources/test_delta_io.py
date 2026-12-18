@@ -79,6 +79,23 @@ ZONED = pl.DataFrame(
 # Delta stores a microsecond timestamp in UTC as it is.
 ZONED_MAPPING = {name: dtype for name, dtype in ZONED_DTYPES.items() if name != "us_utc"}
 
+# Temporal types inside lists and structs, with a nanosecond part, a time zone and a null.
+NESTED = pl.DataFrame(
+    {
+        "ns": pl.Series([1_705_311_000_123_456_789, None]).cast(NANOSECOND_DATETIME),
+        "ny": _zoned([datetime(2024, 1, 15, 9, 30), datetime(2024, 7, 15, 16, 0)], pl.Datetime("us", NEW_YORK)),
+        "dur": pl.Series([1000, 2000], dtype=MILLISECOND_DURATION),
+        "t": [time(9, 30), time(16, 0)],
+        "x": [1, 2],
+    }
+).select(
+    pl.concat_list("ns").alias("list"),
+    pl.struct("ny", "dur", "t", "x").alias("struct"),
+    pl.concat_list(pl.struct("ns", "x")).alias("list_of_structs"),
+    pl.concat_list("x").alias("plain"),
+)
+NESTED_MAPPING = {name: dtype for name, dtype in NESTED.schema.items() if name != "plain"}
+
 
 @dataclass(frozen=True)
 class LogicalMappingCase:
@@ -97,6 +114,7 @@ class LogicalMappingCase:
             LogicalMappingCase("infer_logical_mapping_from_schema_basic", df=SAMPLE, mapping=SAMPLE_MAPPING),
             LogicalMappingCase("infer_logical_mapping_ignores_non_temporal", df=pl.DataFrame({"x": [1, 2], "y": ["a", "b"]}), mapping={}),
             LogicalMappingCase("infer_logical_mapping_keeps_time_zones", df=ZONED, mapping=ZONED_MAPPING),
+            LogicalMappingCase("infer_logical_mapping_of_nested_temporal_types", df=NESTED, mapping=NESTED_MAPPING),
         ]
     ),
 )
@@ -116,7 +134,7 @@ def _description_mapping(path: str) -> dict | None:
     payload = extract_description_block(desc, _MAPPING_BLOCK_TAG) if desc else None
     if payload is not None:
         assert_translated_text(desc, [f"[{_MAPPING_BLOCK_TAG}:begin]", f"[{_MAPPING_BLOCK_TAG}:end]"])
-    return None if payload is None else metadata_to_mapping(base64.b64decode(payload))
+    return None if payload is None else metadata_to_mapping(base64.b64decode(payload), pl.Schema(DeltaTable(path).schema()))
 
 
 @dataclass(frozen=True)
@@ -171,6 +189,7 @@ ROUNDTRIPS = [
         expected_mapping={"ts_ns": NANOSECOND_DATETIME},
     ),
     DeltaRoundtripCase("delta_streaming_write_batches", frame=SAMPLE, expected_mapping=SAMPLE_MAPPING, sink_options={"chunk_size": 2}),
+    DeltaRoundtripCase("nested_temporal_types_roundtrip", frame=NESTED, expected_mapping=NESTED_MAPPING),
     *[
         DeltaRoundtripCase(
             f"zoned_datetimes_keep_their_time_zone-{'deltalake_pushdown' if pushdown else 'no_deltalake_pushdown'}",
