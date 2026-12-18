@@ -226,6 +226,7 @@ def _scan_database_with_polars(
     fetch_size: int,
     cast_map: dict[str, Any] | None,
     partitions: "Partitioner | Iterable[ReadPartition] | None",
+    max_concurrency: int | None,
     kwargs: dict[str, Any],
 ) -> pl.LazyFrame:
     """``scan_db(..., use_polars_scan_database=True)``: read with ``pl.scan_database`` instead of this module's reader."""
@@ -238,12 +239,17 @@ def _scan_database_with_polars(
             "use_polars_scan_database=True cannot be combined with `cast_map`, which casts in the database. Pass `schema_overrides=` "
             "instead: pl.scan_database casts those columns after the read, and filters on them then stay in Polars."
         )
+    if max_concurrency is not None:
+        raise ValueError(
+            "use_polars_scan_database=True cannot be combined with `max_concurrency`, which caps the partitions read at once: "
+            "pl.scan_database reads with one query. Pass `max_connections=` to cap the connections it opens."
+        )
     return pl.scan_database(query, connection, **{"batch_size": fetch_size, **kwargs})
 
 
 def scan_db(
     query: str,
-    connection: str,
+    connection: str | Any,
     fetch_size: int = 10000,
     cast_map: dict[str, Any] | None = None,
     *,
@@ -276,7 +282,9 @@ def scan_db(
 
     Args:
         query (str): The SQL query to execute
-        connection (str): A connection string (*not* a database connection object)
+        connection (str): An ODBC connection string (*not* a database connection object). With \
+            ``use_polars_scan_database=True``, anything ``pl.scan_database`` accepts instead: a URI, an ODBC \
+            connection string, a SQLAlchemy engine, a connection factory or a connection object.
         fetch_size (int, default 10000): Number of rows to fetch at a time. This is a default needed by the \
             source generator function that scan_db wraps (because it is required \
             by the Polars IO plugins API). This value will only be used if Polars \
@@ -317,19 +325,29 @@ def scan_db(
               SQLAlchemy engine, ...), and no ODBC driver is needed for databases Polars reads with another driver.
             - ``**kwargs`` go to ``pl.scan_database`` (``driver``, ``dialect``, ``schema_overrides``, ``order_by``, \
               ...) instead of to arrow-odbc, and ``fetch_size`` is its ``batch_size``.
-            - ``partitions`` and ``cast_map`` raise ``ValueError``: Polars cannot read in partitions yet, and it casts \
-              after the read (``schema_overrides``) instead of in the database.
+            - ``partitions``, ``cast_map`` and ``max_concurrency`` raise ``ValueError``: Polars cannot read in \
+              partitions yet, and it casts after the read (``schema_overrides``) instead of in the database. \
+              ``max_partitions`` has no effect.
             - Polars pushes fewer filters to the database. For example a ``str.contains`` with a pattern is applied \
               by Polars after the read, where the default reader sends a SQL ``LIKE``.
             - ``explain()`` shows the SQL that will be sent. ``description`` is not used, and the SQL dialect \
               fixes of this library (SQL Server) do not apply.
+            - On SQL Server (seen with Polars 2.2.0 against SQL Server 2022): with an ODBC connection string \
+              ``pl.scan_database`` reads with arrow-odbc unless ``driver=`` names another driver, and then no \
+              filter reached the database, only the column selection and ``TOP``. With ``driver="pyodbc"`` \
+              simple comparisons are pushed, but filters on ``DATETIME``, ``SMALLDATETIME``, ``DATETIME2(7)`` \
+              and ``BIT`` columns are not. A query that ends in an ``OPTION (...)`` hint fails with error 156, \
+              because Polars wraps the query in a subquery; the default reader moves the hint to the end of the \
+              outer query.
         **kwargs: Additional arguments for the database connector
 
     Returns:
         pl.LazyFrame: A Polars LazyFrame with predicate pushdown support
     """
     if use_polars_scan_database:
-        return _scan_database_with_polars(query, connection, fetch_size=fetch_size, cast_map=cast_map, partitions=partitions, kwargs=kwargs)
+        return _scan_database_with_polars(
+            query, connection, fetch_size=fetch_size, cast_map=cast_map, partitions=partitions, max_concurrency=max_concurrency, kwargs=kwargs
+        )
 
     conn_string = connection if isinstance(connection, str) else str(connection)
 

@@ -11,6 +11,7 @@ filter keeps.
 
 import base64
 import math
+import os
 import shutil
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, field
@@ -584,6 +585,75 @@ def test_scan_delta_leaves_file_skipping_to_polars(delta_tables, monkeypatch):
     out = cpl.scan_delta(delta_tables["partitioned"], credential_provider=None).filter(pl.col("p") == "A").collect()
     assert sorted(out["x"]) == [1, 2]
     assert filters and all(call == ((), {}) for call in filters)
+
+
+def _write_one_file_per_row(path: str, *, partitioned: bool) -> None:
+    """A table of four files with one row each: ``ts`` is a nanosecond datetime, stored as an integer, and ``v`` is 0 to 3."""
+    frame = pl.DataFrame({"ts": _consecutive_seconds(4), "v": range(4)})
+    if partitioned:
+        cpl.sink_delta(frame.lazy(), path, mode="overwrite", delta_write_options={"partition_by": ["ts"]})
+    else:
+        for row in frame.iter_slices(1):
+            cpl.sink_delta(row.lazy(), path, mode="append")
+
+
+def _write_text_partitions(path: str) -> None:
+    write_deltalake(path, pl.DataFrame({"p": ["A", "B", "C", "D"], "v": range(4)}).to_arrow(), partition_by=["p"])
+
+
+@dataclass(frozen=True)
+class FileSkippingCase:
+    """A table of four files, one row each (``v`` is 0 to 3), and a filter that only the row ``keeps`` matches."""
+
+    id: str
+    _: KW_ONLY
+    write: Callable[[str], None]
+    predicate: pl.Expr
+    keeps: int
+
+
+_SECOND_3 = datetime(2025, 1, 1, 0, 0, 3)
+FILE_SKIPPING = [
+    FileSkippingCase("text_partition_eq", write=_write_text_partitions, predicate=pl.col("p") == "B", keeps=1),
+    FileSkippingCase(
+        "mapped_ns_partition_eq",
+        write=lambda path: _write_one_file_per_row(path, partitioned=True),
+        predicate=pl.col("ts") == datetime(2025, 1, 1, 0, 0, 1),
+        keeps=1,
+    ),
+    FileSkippingCase(
+        "mapped_ns_partition_range", write=lambda path: _write_one_file_per_row(path, partitioned=True), predicate=pl.col("ts") >= _SECOND_3, keeps=3
+    ),
+    # not a partition column: the files are skipped by the minimum and maximum the Delta log holds for each
+    FileSkippingCase(
+        "mapped_ns_column_statistics",
+        write=lambda path: _write_one_file_per_row(path, partitioned=False),
+        predicate=pl.col("ts") >= _SECOND_3,
+        keeps=3,
+    ),
+]
+
+
+@pytest.mark.skipif(not POLARS_PRUNES_DELTA_FILES, reason="before Polars 1.40 scan_delta prunes files itself (test_delta_pruning_pre_1_40.py)")
+@pytest.mark.parametrize("case", as_params(FILE_SKIPPING))
+def test_scan_delta_skips_the_files_a_filter_cannot_match(tmp_path, case: FileSkippingCase):
+    """The files the filter cannot match are deleted, so the filtered read only succeeds if the filter reaches
+    ``pl.scan_delta`` (translated to the stored integers for a mapped column) and those files are never opened.
+
+    The files are deleted and not overwritten with junk: on Polars 2.0 to 2.2 ``pl.scan_delta(...).collect_batches()``
+    returns no rows and no error for a table with a junk file, so a junk file opened by mistake could go unnoticed.
+    """
+    path = str(tmp_path / "t")
+    case.write(path)
+    uris = DeltaTable(path).file_uris()
+    skipped = [uri for uri in uris if pl.read_parquet(uri, hive_partitioning=False)["v"].to_list() != [case.keeps]]
+    assert len(uris) == 4 and len(skipped) == 3
+    for uri in skipped:
+        os.remove(uri)
+    lf = cpl.scan_delta(path, credential_provider=None)
+    with pytest.raises(POLARS_ERRORS):
+        lf.collect()
+    assert lf.filter(case.predicate).collect()["v"].to_list() == [case.keeps]
 
 
 def test_delta_partition_pushdown_ne_keeps_empty_string(tmp_path):

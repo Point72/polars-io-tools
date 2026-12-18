@@ -145,13 +145,23 @@ This is opt-in because the two readers differ:
 
 - Extra keyword arguments go to `pl.scan_database` (`driver`, `dialect`, `schema_overrides`,
   `order_by`, ...) instead of to arrow-odbc, and `fetch_size` is its `batch_size`.
-- `partitions=` and `cast_map=` raise: Polars cannot read in partitions yet, and it casts after the
-  read (`schema_overrides=`) instead of in the database.
+- `partitions=`, `cast_map=` and `max_concurrency=` raise: Polars cannot read in partitions yet, and
+  it casts after the read (`schema_overrides=`) instead of in the database. `max_partitions=` has no
+  effect.
 - Polars sends fewer filters to the database. Comparisons, `is_in`, `is_between` and null checks are
   sent; a `str.contains` with a pattern is applied by Polars after the read, where the default
   reader sends a SQL `LIKE`.
 - `explain()` shows the SQL that will be sent. `description=` is not used, and this library's SQL
   Server dialect fixes do not apply.
+
+On SQL Server the difference is larger (seen with Polars 2.2.0 against SQL Server 2022):
+
+- With an ODBC connection string, `pl.scan_database` reads with arrow-odbc unless `driver=` names
+  another driver, and then no filter reached the database, only the column selection and `TOP`.
+- With `driver="pyodbc"` simple comparisons are pushed, but filters on `DATETIME`, `SMALLDATETIME`,
+  `DATETIME2(7)` and `BIT` columns are not.
+- A query that ends in an `OPTION (...)` hint fails with error 156, because Polars wraps the query in
+  a subquery. The default reader moves the hint to the end of the outer query.
 
 ## Read from ClickHouse
 
@@ -201,10 +211,11 @@ the time range to query.
 
 ## Read a Delta Lake table
 
-`scan_delta` wraps Polars' `pl.scan_delta` and adds two things: partition pruning via the
-`deltalake` library, and transparent recovery of logical types (`Datetime[ns/ms]`,
-`Duration`, `Time`) that Delta cannot store natively but that `sink_delta` records in the
-table metadata.
+`scan_delta` wraps Polars' `pl.scan_delta` and adds transparent recovery of logical types
+(`Datetime[ns/ms]`, `Duration`, `Time`) that Delta cannot store natively but that `sink_delta`
+records in the table metadata. Filters on those columns are rewritten to the stored values, so
+they still skip files. Before Polars 1.40 it also adds partition pruning via the `deltalake`
+library.
 
 ```python
 from polars_io_tools import scan_delta

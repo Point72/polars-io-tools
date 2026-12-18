@@ -111,8 +111,9 @@ def test_the_read_is_handed_to_scan_database_without_odbc(monkeypatch):
         ({"partitions": by_value("year")}, "cannot be combined with `partitions`"),
         ({"partitions": []}, "cannot be combined with `partitions`"),
         ({"cast_map": {"year": pl.Int32}}, "cannot be combined with `cast_map`"),
+        ({"max_concurrency": 2}, "cannot be combined with `max_concurrency`"),
     ],
-    ids=["partitioner", "explicit_partitions", "cast_map"],
+    ids=["partitioner", "explicit_partitions", "cast_map", "max_concurrency"],
 )
 def test_arguments_scan_database_cannot_honour_raise(database_uri, scan_kwargs, message):
     with pytest.raises(ValueError, match=message):
