@@ -178,47 +178,94 @@ class LogicalSpec(BaseModel):
     time_zone: str | None = None
 
 
+class NestedSpec(BaseModel):
+    """The temporal types inside a List or Struct column: of the column itself, of the element of a List, or of fields of a Struct."""
+
+    leaf: LogicalSpec | None = None
+    inner: NestedSpec | None = None
+    fields: dict[str, NestedSpec] | None = None
+
+
 class LogicalMappingMetadata(BaseModel):
     version: int = 1
     columns: dict[str, LogicalSpec]
+    nested: dict[str, NestedSpec] = {}
+
+
+def _logical_spec(dt: pl.DataType) -> LogicalSpec:
+    unit = TimeUnit.from_string(getattr(dt, "time_unit", None))
+    tz = getattr(dt, "time_zone", None)
+    return LogicalSpec(dtype=DataType.from_polars_dtype(dt), unit=unit, time_zone=tz)
+
+
+def _nested_spec(dt: pl.DataType) -> NestedSpec | None:
+    """The temporal types inside ``dt``, or None when it has none."""
+    if isinstance(dt, pl.List):
+        inner = _nested_spec(dt.inner)
+        return None if inner is None else NestedSpec(inner=inner)
+    if isinstance(dt, pl.Struct):
+        fields = {field.name: spec for field in dt.fields if (spec := _nested_spec(field.dtype)) is not None}
+        return NestedSpec(fields=fields) if fields else None
+    if isinstance(dt, (pl.Datetime, pl.Duration)) or dt == pl.Time:
+        return NestedSpec(leaf=_logical_spec(dt))
+    return None
 
 
 def mapping_to_metadata(mapping: dict[str, pl.DataType]) -> bytes:
     cols: dict[str, LogicalSpec] = {}
+    nested: dict[str, NestedSpec] = {}
     for name, dt in mapping.items():
+        if (spec := _nested_spec(dt)) is not None and spec.leaf is None:
+            nested[name] = spec
+            continue
         ed = DataType.from_polars_dtype(dt)
         if ed == DataType.UNKNOWN:
             raise ValueError(f"Unsupported dtype {dt} for column {name!r} in logical mapping metadata")
-        unit = TimeUnit.from_string(getattr(dt, "time_unit", None))
-        tz = getattr(dt, "time_zone", None)
-        cols[name] = LogicalSpec(dtype=ed, unit=unit, time_zone=tz)
-    model = LogicalMappingMetadata(version=1, columns=cols)
-    return json.dumps(model.model_dump(mode="json")).encode()
+        cols[name] = _logical_spec(dt)
+    data = LogicalMappingMetadata(version=1, columns=cols).model_dump(mode="json", exclude={"nested"})
+    if nested:
+        data["nested"] = {name: spec.model_dump(mode="json", exclude_none=True) for name, spec in nested.items()}
+    return json.dumps(data).encode()
 
 
-def metadata_to_mapping(meta_bytes: bytes) -> dict[str, pl.DataType]:
+def _logical_dtype(spec: LogicalSpec) -> pl.DataType:
+    if spec.dtype == DataType.DATETIME:
+        unit_str = spec.unit.to_datetime_conversion() if spec.unit is not None else None
+        kwargs = {}
+        if unit_str:
+            kwargs["time_unit"] = unit_str
+        if spec.time_zone:
+            kwargs["time_zone"] = spec.time_zone
+        return pl.Datetime(**kwargs)
+    if spec.dtype == DataType.DURATION:
+        unit_str = spec.unit.to_datetime_conversion() if spec.unit is not None else None
+        if unit_str and unit_str in ("ns", "us", "ms"):
+            return pl.Duration(unit_str)  # type: ignore[arg-type]
+        return pl.Duration()
+    if spec.dtype == DataType.TIME:
+        return pl.Time()
+    return spec.dtype.get_class()
+
+
+def _nested_logical_dtype(stored: pl.DataType, spec: NestedSpec) -> pl.DataType:
+    """``stored`` with the temporal types of ``spec`` in place of the integers they are stored as."""
+    if spec.leaf is not None:
+        return _logical_dtype(spec.leaf)
+    if spec.inner is not None and isinstance(stored, pl.List):
+        return pl.List(_nested_logical_dtype(stored.inner, spec.inner))
+    if spec.fields is not None and isinstance(stored, pl.Struct):
+        return pl.Struct(
+            [pl.Field(f.name, _nested_logical_dtype(f.dtype, spec.fields[f.name]) if f.name in spec.fields else f.dtype) for f in stored.fields]
+        )
+    return stored
+
+
+def metadata_to_mapping(meta_bytes: bytes, stored_schema: dict[str, pl.DataType] | None = None) -> dict[str, pl.DataType]:
+    """The mapping in ``meta_bytes``. List and Struct columns are included only with ``stored_schema``, the dtypes the columns are stored as."""
     data = json.loads(meta_bytes)
     model = LogicalMappingMetadata.model_validate(data)
-    cols: dict[str, pl.DataType] = {}
-    for name, spec in model.columns.items():
-        base_cls = spec.dtype.get_class()
-        if spec.dtype == DataType.DATETIME:
-            unit_str = spec.unit.to_datetime_conversion() if spec.unit is not None else None
-            kwargs = {}
-            if unit_str:
-                kwargs["time_unit"] = unit_str
-            if spec.time_zone:
-                kwargs["time_zone"] = spec.time_zone
-            dt = pl.Datetime(**kwargs)
-        elif spec.dtype == DataType.DURATION:
-            unit_str = spec.unit.to_datetime_conversion() if spec.unit is not None else None
-            if unit_str and unit_str in ("ns", "us", "ms"):
-                dt = pl.Duration(unit_str)  # type: ignore[arg-type]
-            else:
-                dt = pl.Duration()
-        elif spec.dtype == DataType.TIME:
-            dt = pl.Time()
-        else:
-            dt = base_cls
-        cols[name] = dt
+    cols: dict[str, pl.DataType] = {name: _logical_dtype(spec) for name, spec in model.columns.items()}
+    for name, spec in model.nested.items():
+        if stored_schema is not None and name in stored_schema:
+            cols[name] = _nested_logical_dtype(stored_schema[name], spec)
     return cols
