@@ -27,6 +27,7 @@ from .util import (
 
 try:
     from deltalake import DeltaTable
+    from deltalake.exceptions import TableNotFoundError
 except ImportError as exc:
     raise optional_deps_error("Delta support") from exc
 
@@ -402,6 +403,49 @@ def with_mapping_description(opts: dict[str, Any], mapping: dict[str, pl.DataTyp
     return new_opts
 
 
+_UNIT_ORDER = {"ms": 0, "us": 1, "ns": 2}
+
+
+def _open_existing_table(target: str, storage_options: dict[str, Any]) -> DeltaTable | None:
+    """The Delta table at ``target``, or None when there is none yet."""
+    try:
+        return DeltaTable(target, storage_options=storage_options)
+    except TableNotFoundError:
+        return None
+
+
+def _casts_to_table_types(schema: dict[str, pl.DataType], table_schema: dict[str, pl.DataType], columns: list[str]) -> dict[str, pl.DataType]:
+    """The dtype to cast each of ``columns`` to, so that a frame of ``schema`` can be added to a table read as ``table_schema``.
+
+    A column that would lose precision, has no time zone where the table has one, or is of another type raises ``ValueError``.
+    """
+    casts: dict[str, pl.DataType] = {}
+    for name in columns:
+        have, want = schema[name], table_schema[name]
+        if have == want:
+            continue
+        if isinstance(have, pl.Datetime) and isinstance(want, pl.Datetime):
+            fits = _UNIT_ORDER[have.time_unit] <= _UNIT_ORDER[want.time_unit] and not (have.time_zone is None and want.time_zone is not None)
+        elif isinstance(have, pl.Duration) and isinstance(want, pl.Duration):
+            fits = _UNIT_ORDER[have.time_unit] <= _UNIT_ORDER[want.time_unit]
+        else:
+            fits = False
+        if not fits:
+            raise ValueError(f"sink_delta cannot add column {name!r} of type {have} to a table that holds it as {want}: convert it to {want} first")
+        casts[name] = want
+    return casts
+
+
+def _set_mapping_description(table: DeltaTable, mapping: dict[str, pl.DataType]) -> None:
+    """Replace the logical mapping in the description of an existing table."""
+    desc = table.metadata().description or ""
+    begin, end = f"[{_MAPPING_BLOCK_TAG}:begin]", f"[{_MAPPING_BLOCK_TAG}:end]"
+    while begin in desc and end in desc.split(begin, 1)[1]:
+        head, rest = desc.split(begin, 1)
+        desc = head.removesuffix("\n") + rest.split(end, 1)[1]
+    table.alter.set_table_description(with_mapping_description({"description": desc}, mapping)["description"])
+
+
 def sink_delta(
     lf: pl.LazyFrame,
     target: str | Path,
@@ -522,13 +566,6 @@ def sink_delta(
             (https://docs.pola.rs/api/python/stable/reference/api/polars.DataFrame.write_delta.html).
         scan_delta : Read a Delta table with logical type translation.
     """
-    # Use Polars logical dtypes only for mapping; no adapters
-    mapping: dict[str, pl.DataType] | None
-    schema = lf.collect_schema()
-    mapping = infer_logical_mapping(schema) if translate_logical_types else None
-
-    exprs = build_delta_write_exprs(schema, mapping)
-
     # Build delta write options; we'll use Polars DataFrame.write_delta
     target_str = str(target)
 
@@ -537,6 +574,36 @@ def sink_delta(
         aws_profile = getattr(credential_provider, "profile_name", aws_profile)
     discovered = _storage_options_for(target_str, aws_profile=aws_profile).polars
     polars_opts = {**discovered, **(storage_options or {})}
+
+    # Use Polars logical dtypes only for mapping; no adapters
+    mapping: dict[str, pl.DataType] | None
+    schema = lf.collect_schema()
+
+    # The mapping of a table is written when the table is created. Rows added to an existing table are cast to its
+    # types, and a write that changes the types of the table rewrites its mapping afterwards.
+    table = _open_existing_table(target_str, polars_opts) if translate_logical_types and mode in ("append", "merge", "overwrite") else None
+    table_mapping: dict[str, pl.DataType] = {}
+    new_mapping: dict[str, pl.DataType] | None = None
+    if table is not None:
+        table_mapping = _read_mapping_from_delta_configuration(table) or {}
+        replaces_table = mode == "overwrite" and not {"predicate", "partition_filters"} & (delta_write_options or {}).keys()
+        if replaces_table:
+            new_mapping = infer_logical_mapping(schema)
+        else:
+            table_schema = _compute_exposed_schema_from_dt(table, table_mapping)
+            inferred = infer_logical_mapping(schema)
+            casts = _casts_to_table_types(schema, table_schema, [n for n in schema if n in table_schema and (n in table_mapping or n in inferred)])
+            if casts:
+                lf = lf.with_columns(pl.col(name).cast(dtype) for name, dtype in casts.items())
+                schema = lf.collect_schema()
+            if mode != "merge":
+                new_mapping = table_mapping | {n: d for n, d in infer_logical_mapping(schema).items() if n not in table_schema}
+        if new_mapping is not None and new_mapping != table_mapping and not hasattr(table.alter, "set_table_description"):
+            raise RuntimeError("sink_delta cannot update the logical mapping of an existing table with this version of deltalake: upgrade deltalake")
+
+    mapping = infer_logical_mapping(schema) if translate_logical_types else None
+
+    exprs = build_delta_write_exprs(schema, mapping)
 
     # Ensure table directory exists if local; write_delta will manage logs/files for local paths
     if not (target_str.startswith(("s3://", "s3a://"))):
@@ -591,13 +658,16 @@ def sink_delta(
         else:
             # Single-batch non-streaming path; use base_opts prepared above
             df = prepared_lf.collect()
-            return df.write_delta(
+            df.write_delta(
                 target,
                 mode=mode,
                 storage_options=polars_opts,
                 credential_provider=credential_provider,
                 delta_write_options=first_opts,
             )
+
+    if new_mapping is not None and new_mapping != table_mapping:
+        _set_mapping_description(DeltaTable(target_str, storage_options=polars_opts), new_mapping)
 
 
 def scan_delta(
