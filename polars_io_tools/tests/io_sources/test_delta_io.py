@@ -212,6 +212,100 @@ def test_roundtrip(tmp_path, case: DeltaRoundtripCase):
     assert _description_mapping(path) == case.expected_mapping
 
 
+_TIMES = [datetime(2024, 1, 15, 9, 30), datetime(2024, 7, 15, 16, 0)]
+_SECONDS = [timedelta(seconds=1), timedelta(seconds=2)]
+
+
+@dataclass(frozen=True)
+class ExistingTableCase:
+    """A column written to an existing Delta table that holds it with another type."""
+
+    id: str
+    _: KW_ONLY
+    # the column the table is created with
+    table: pl.Series
+    # the column of the frame written to the table next
+    written: pl.Series
+    mode: str = "append"
+    # the column read afterwards; None: the write raises and the table is left as it was
+    want: pl.Series | None
+
+
+EXISTING_TABLE_WRITES = [
+    ExistingTableCase(
+        "append_casts_a_coarser_datetime",
+        table=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+        want=pl.Series(_TIMES * 2, dtype=pl.Datetime("ns")),
+    ),
+    ExistingTableCase(
+        "append_converts_another_time_zone",
+        table=_zoned(_TIMES, pl.Datetime("ns", NEW_YORK)),
+        written=_zoned(_TIMES, pl.Datetime("ns", "UTC")),
+        want=pl.concat([_zoned(_TIMES, pl.Datetime("ns", NEW_YORK)), _zoned(_TIMES, pl.Datetime("ns", "UTC")).dt.convert_time_zone(NEW_YORK)]),
+    ),
+    ExistingTableCase(
+        "append_casts_a_coarser_duration",
+        table=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+        written=pl.Series(_SECONDS, dtype=pl.Duration("ms")),
+        want=pl.Series(_SECONDS * 2, dtype=pl.Duration("ns")),
+    ),
+    ExistingTableCase(
+        "append_refuses_a_finer_datetime",
+        table=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        want=None,
+    ),
+    ExistingTableCase(
+        "append_refuses_a_datetime_without_the_time_zone",
+        table=_zoned(_TIMES, pl.Datetime("ns", NEW_YORK)),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        want=None,
+    ),
+    ExistingTableCase(
+        "append_refuses_a_duration_for_integers", table=pl.Series([5, 6]), written=pl.Series(_SECONDS, dtype=pl.Duration("ns")), want=None
+    ),
+    ExistingTableCase(
+        "append_refuses_integers_for_a_duration", table=pl.Series(_SECONDS, dtype=pl.Duration("ns")), written=pl.Series([5, 6]), want=None
+    ),
+    ExistingTableCase(
+        "overwrite_replaces_the_mapping",
+        table=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+        mode="overwrite",
+        want=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+    ),
+    ExistingTableCase(
+        "overwrite_removes_the_mapping",
+        table=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+        written=pl.Series([5, 6]),
+        mode="overwrite",
+        want=pl.Series([5, 6]),
+    ),
+    ExistingTableCase(
+        "overwrite_adds_the_mapping",
+        table=pl.Series([5, 6]),
+        written=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+        mode="overwrite",
+        want=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+    ),
+]
+
+
+@pytest.mark.parametrize("case", as_params(EXISTING_TABLE_WRITES))
+def test_sink_delta_to_an_existing_table_of_another_type(tmp_path, case: ExistingTableCase):
+    path = str(tmp_path / "t")
+    cpl.sink_delta(pl.DataFrame({"c": case.table}).lazy(), path)
+    frame = pl.DataFrame({"c": case.written}).lazy()
+    if case.want is None:
+        with pytest.raises(ValueError, match="cannot add column 'c'"):
+            cpl.sink_delta(frame, path, mode=case.mode)
+    else:
+        cpl.sink_delta(frame, path, mode=case.mode)
+    want = pl.DataFrame({"c": case.table if case.want is None else case.want})
+    assert_frame_equal(cpl.scan_delta(path, credential_provider=None).collect().sort("c"), want.sort("c"))
+
+
 @dataclass(frozen=True)
 class ChunkSizeCase:
     """A ``chunk_size`` for an append, and whether the append streams batches."""
