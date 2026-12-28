@@ -20,14 +20,16 @@ concurrency:
 
 permissions:
   contents: read
-  checks: write
-  pull-requests: write
 
 env:
   HYPOTHESIS_PROFILE: ci
 
 jobs:
   build:
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
     runs-on: ubuntu-24.04
 
     strategy:
