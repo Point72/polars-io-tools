@@ -9,6 +9,7 @@ argument of ``scan_delta``.
 """
 
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 import polars as pl
@@ -115,6 +116,8 @@ def _convert_literal_for_partition(value: Any, dtype: pl.DataType | None) -> Any
         if isinstance(dtype, pl.Datetime):
             # Use Polars to compute epoch counts in the target time unit
             unit = getattr(dtype, "time_unit", None) or "ns"
+            if unit == "us":
+                return value.astimezone(UTC) if isinstance(value, datetime) and value.tzinfo is not None else value
             s = pl.Series([value]).cast(pl.Datetime(unit), strict=False)
             return s.dt.timestamp(unit).cast(pl.Int64).to_list()[0]
         if isinstance(dtype, pl.Duration):

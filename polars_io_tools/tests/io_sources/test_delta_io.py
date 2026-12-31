@@ -35,7 +35,7 @@ from polars_io_tools.io_sources.delta_io import (
 )
 from polars_io_tools.io_sources.util import _storage_options_for, extract_description_block
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars, assert_translated_text
-from polars_io_tools.tests.helpers.cases import as_params, epoch_ns
+from polars_io_tools.tests.helpers.cases import NEW_YORK, as_params, epoch_ns
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
 from polars_io_tools.tests.helpers.polars_versions import polars_has
 from polars_io_tools.tests.helpers.property_checks import SETTINGS, show
@@ -64,6 +64,21 @@ SAMPLE = pl.DataFrame(
 )
 SAMPLE_MAPPING = {"ts": NANOSECOND_DATETIME, "dur_ms": MILLISECOND_DURATION}
 
+ZONED_DTYPES = {f"{unit}_{name}": pl.Datetime(unit, zone) for unit in ("ns", "us", "ms") for name, zone in (("utc", "UTC"), ("ny", NEW_YORK))}
+
+
+def _zoned(times: list[datetime], dtype: pl.Datetime) -> pl.Series:
+    """Local times in the time zone of ``dtype``."""
+    return pl.Series(times).cast(pl.Datetime(dtype.time_unit)).dt.replace_time_zone(dtype.time_zone)
+
+
+# One column per time unit and time zone, with a winter and a summer time: New York is 5 and 4 hours behind UTC.
+ZONED = pl.DataFrame(
+    {name: _zoned([datetime(2024, 1, 15, 9, 30), datetime(2024, 7, 15, 16, 0)], dtype) for name, dtype in ZONED_DTYPES.items()} | {"x": [1, 2]}
+)
+# Delta stores a microsecond timestamp in UTC as it is.
+ZONED_MAPPING = {name: dtype for name, dtype in ZONED_DTYPES.items() if name != "us_utc"}
+
 
 @dataclass(frozen=True)
 class LogicalMappingCase:
@@ -81,6 +96,7 @@ class LogicalMappingCase:
         [
             LogicalMappingCase("infer_logical_mapping_from_schema_basic", df=SAMPLE, mapping=SAMPLE_MAPPING),
             LogicalMappingCase("infer_logical_mapping_ignores_non_temporal", df=pl.DataFrame({"x": [1, 2], "y": ["a", "b"]}), mapping={}),
+            LogicalMappingCase("infer_logical_mapping_keeps_time_zones", df=ZONED, mapping=ZONED_MAPPING),
         ]
     ),
 )
@@ -155,6 +171,15 @@ ROUNDTRIPS = [
         expected_mapping={"ts_ns": NANOSECOND_DATETIME},
     ),
     DeltaRoundtripCase("delta_streaming_write_batches", frame=SAMPLE, expected_mapping=SAMPLE_MAPPING, sink_options={"chunk_size": 2}),
+    *[
+        DeltaRoundtripCase(
+            f"zoned_datetimes_keep_their_time_zone-{'deltalake_pushdown' if pushdown else 'no_deltalake_pushdown'}",
+            frame=ZONED,
+            expected_mapping=ZONED_MAPPING,
+            scan_options={"pushdown_predicate_deltalake": pushdown},
+        )
+        for pushdown in (False, True)
+    ],
     DeltaRoundtripCase(
         "scan_delta_reads_description_mapping", frame=pl.DataFrame({"ts": _consecutive_seconds(5)}), expected_mapping={"ts": NANOSECOND_DATETIME}
     ),
@@ -656,6 +681,25 @@ def test_scan_delta_skips_the_files_a_filter_cannot_match(tmp_path, case: FileSk
     assert lf.filter(case.predicate).collect()["v"].to_list() == [case.keeps]
 
 
+@pytest.mark.parametrize("dtype", [pytest.param(dtype, id=name) for name, dtype in ZONED_DTYPES.items()])
+def test_scan_delta_filters_a_zoned_datetime_partition(tmp_path, dtype):
+    """A filter on a partition column with a time zone gives the rows plain Polars gives."""
+    ts = _zoned([datetime(2024, 1, 15, 9 + hour, 30) for hour in range(4)], dtype)
+    frame = pl.DataFrame({"ts": ts, "v": range(4)})
+    path = str(tmp_path / "t")
+    cpl.sink_delta(frame.lazy(), path, delta_write_options={"partition_by": ["ts"]})
+    lf = cpl.scan_delta(path, credential_provider=None)
+    assert lf.collect_schema()["ts"] == dtype
+    assert len(DeltaTable(path).file_uris()) == 4
+    for predicate in (
+        pl.col("ts") == pl.lit(ts[2], dtype=dtype),
+        pl.col("ts") != ts[1],
+        pl.col("ts").is_in(ts.gather([0, 3]).implode()),
+        (pl.col("ts") > ts[0]) & (pl.col("ts") <= ts[2]),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect().sort("v"), frame.filter(predicate))
+
+
 def test_delta_partition_pushdown_ne_keeps_empty_string(tmp_path):
     """delta-rs reads the "" partition as null, so "!=" must not prune it.
 
@@ -784,7 +828,12 @@ _DELTA_VALUES = {
     pl.Date(): st.integers(19_000, 19_040),
     pl.Datetime("us"): st.integers(0, 60).map(lambda h: 1_704_067_200 * 10**6 + h * _HOUR_US),
     pl.Datetime("us", "UTC"): st.integers(0, 60).map(lambda h: 1_704_067_200 * 10**6 + h * _HOUR_US),
+    pl.Datetime("us", NEW_YORK): st.integers(0, 60).map(lambda h: 1_704_067_200 * 10**6 + h * _HOUR_US),
+    pl.Datetime("ms", "UTC"): st.integers(0, 60).map(lambda h: 1_704_067_200 * 10**3 + h * _HOUR_US // 1000),
     pl.Datetime("ns"): st.tuples(st.integers(0, 60), st.sampled_from([0, 500])).map(
+        lambda p: (1_704_067_200 * 10**6 + p[0] * _HOUR_US) * 1000 + p[1]
+    ),
+    pl.Datetime("ns", NEW_YORK): st.tuples(st.integers(0, 60), st.sampled_from([0, 500])).map(
         lambda p: (1_704_067_200 * 10**6 + p[0] * _HOUR_US) * 1000 + p[1]
     ),
     pl.Float64(): st.sampled_from([0.0, 1.5, -2.0, math.nan]),
