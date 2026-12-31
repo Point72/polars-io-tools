@@ -13,7 +13,7 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS, POLARS_HAS_COLLECT_BATCHES
+from polars_io_tools._compat import POLARS_ELIDES_SORTED_SORTS
 from polars_io_tools.io_sources.sortedness import known_sorted
 from polars_io_tools.testing import PredicateTracker
 from polars_io_tools.tests.helpers.assertions import assert_pushed_time_bounds
@@ -307,7 +307,6 @@ def test_ts_ffill_over_with_filtering(lookback, index_dtype):
         assert sorted(tracker.last_predicate.meta.root_names()) == ["Date", "Symbol"]
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 def test_collect_batches_ts_with_columns_yields_equal():
     dates = [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
     vals = [1, 2, 3, 4]

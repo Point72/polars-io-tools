@@ -3,8 +3,6 @@ from typing import Any
 
 import polars as pl
 
-from .._compat import POLARS_HAS_COLLECT_BATCHES
-
 __all__ = ("iter_rows",)
 
 
@@ -16,8 +14,7 @@ def iter_rows(
 
     This function wraps efficient batch collection with row-by-row iteration,
     allowing you to process large LazyFrames without loading everything into memory.
-    Internally uses `collect_batches` when available (Polars >= 1.34.0) or falls back
-    to slicing for older versions.
+    Internally uses `LazyFrame.collect_batches`.
 
     Args:
         lf (pl.LazyFrame): The LazyFrame to iterate over
@@ -42,11 +39,5 @@ def iter_rows(
             (1, 10)
             (2, 20)
     """
-
-    if POLARS_HAS_COLLECT_BATCHES:
-        for batch in lf.collect_batches(chunk_size=buffer_size, maintain_order=maintain_order):
-            for row in batch.iter_rows(named=named, buffer_size=buffer_size):
-                yield row
-    else:
-        for row in lf.collect().iter_rows(named=named, buffer_size=buffer_size):
-            yield row
+    for batch in lf.collect_batches(chunk_size=buffer_size, maintain_order=maintain_order):
+        yield from batch.iter_rows(named=named, buffer_size=buffer_size)

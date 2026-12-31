@@ -18,7 +18,6 @@ import requests
 from polars.testing import assert_frame_equal
 from urllib3.response import HTTPResponse
 
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES
 from polars_io_tools.io_sources import lazy_clickhouse_reader
 from polars_io_tools.io_sources.lazy_clickhouse_reader import get_batch_reader_http
 from polars_io_tools.tests.helpers.assertions import assert_translated_text
@@ -153,7 +152,6 @@ def test_scan_clickhouse_request_carries(fake_database, case: RequestOptionCase)
     assert given.get("params", {}) == case.scan_options.get("params", {}), "the caller's params were modified"
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 def test_scan_clickhouse_runtime_batch_size_overrides_fetch_size(fake_database, monkeypatch):
     original_register = lazy_clickhouse_reader.register_io_source_with_is_pure
     runtime_batch_sizes = []

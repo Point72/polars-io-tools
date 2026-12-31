@@ -16,7 +16,6 @@ import polars as pl
 from hypothesis import strategies as st
 
 from polars_io_tools.tests.helpers.cases import AWKWARD_STRINGS, COLUMN_DTYPES, INT64_MIN_MAX, NEW_YORK, NEW_YORK_2024_CLOCK_CHANGES_US
-from polars_io_tools.tests.helpers.polars_versions import polars_has
 
 POLARS_ERRORS = (Exception, pl.exceptions.PanicException)
 """What evaluating an expression with Polars can raise; a Rust panic is not an ``Exception``."""
@@ -39,7 +38,7 @@ COMPARISONS = {
 
 def is_in_values(series: pl.Series) -> pl.Expr:
     """``series`` as the argument of ``is_in``, keeping its dtype."""
-    return pl.lit(series.implode()) if polars_has("is_in_takes_a_list_value") else pl.lit(series)
+    return pl.lit(series.implode())
 
 
 def raw_values(dtype: pl.DataType) -> st.SearchStrategy:

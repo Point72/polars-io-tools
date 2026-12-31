@@ -11,6 +11,7 @@ filter keeps.
 
 import base64
 import math
+import os
 import shutil
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, field
@@ -23,11 +24,9 @@ from hypothesis import given, note, strategies as st
 from polars.testing import assert_frame_equal
 
 import polars_io_tools as cpl
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES, POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL
-from polars_io_tools.io_sources import delta_io
+from polars_io_tools._compat import POLARS_PRUNES_DELTA_FILES
 from polars_io_tools.io_sources.delta_io import (
     _MAPPING_BLOCK_TAG,
-    _get_partition_uris,
     build_delta_write_exprs,
     infer_logical_mapping,
     metadata_to_mapping,
@@ -38,6 +37,7 @@ from polars_io_tools.io_sources.util import _storage_options_for, extract_descri
 from polars_io_tools.tests.helpers.assertions import assert_matches_plain_polars, assert_translated_text
 from polars_io_tools.tests.helpers.cases import as_params, epoch_ns
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
+from polars_io_tools.tests.helpers.polars_versions import polars_has
 from polars_io_tools.tests.helpers.property_checks import SETTINGS, show
 from polars_io_tools.tests.helpers.strategies import (
     POLARS_ERRORS,
@@ -197,7 +197,6 @@ class ChunkSizeCase:
     expect_batches: bool
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 @pytest.mark.parametrize(
     "case",
     as_params(
@@ -224,6 +223,88 @@ def test_delta_chunk_size_controls_collect_batches(tmp_path, case: ChunkSizeCase
         cpl.sink_delta(SAMPLE.lazy(), path, mode="append", chunk_size=case.chunk_size)
     assert bool(called) == case.expect_batches
     assert_frame_equal(cpl.scan_delta(path).collect(), pl.concat([SAMPLE, SAMPLE]), check_row_order=False)
+
+
+def test_sink_delta_writes_a_sorted_query_as_sorted_files(tmp_path):
+    """The default writer keeps the row order of the query, which ``polars.LazyFrame.sink_delta`` does not."""
+    path = str(tmp_path / "t")
+    rows = pl.LazyFrame({"k": pl.int_range(200_000, eager=True).reverse()})
+    cpl.sink_delta(rows.sort("k"), path, mode="append", chunk_size=50_000)
+    files = [pl.read_parquet(uri)["k"] for uri in DeltaTable(path).file_uris()]
+    assert sum(len(f) for f in files) == 200_000
+    assert all(f.is_sorted() for f in files)
+
+
+EXISTING = SAMPLE.head(2)
+
+
+@dataclass(frozen=True)
+class PolarsSinkCase:
+    """A write of ``SAMPLE`` with ``use_polars_sink=True``, to a new table or to one that holds ``EXISTING``."""
+
+    id: str
+    _: KW_ONLY
+    mode: str
+    table_exists: bool
+    expected: pl.DataFrame
+    commits: int = 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    as_params(
+        [
+            PolarsSinkCase("error_creates_the_table", mode="error", table_exists=False, expected=SAMPLE),
+            PolarsSinkCase("overwrite_replaces_the_rows", mode="overwrite", table_exists=True, expected=SAMPLE),
+            PolarsSinkCase("append_adds_the_rows", mode="append", table_exists=True, expected=pl.concat([EXISTING, SAMPLE])),
+            PolarsSinkCase("ignore_leaves_the_table", mode="ignore", table_exists=True, expected=EXISTING, commits=0),
+        ]
+    ),
+)
+def test_use_polars_sink_writes_with_the_polars_sink_in_one_commit(tmp_path, case: PolarsSinkCase):
+    path = str(tmp_path / "t")
+    version_before = -1
+    if case.table_exists:
+        cpl.sink_delta(EXISTING.lazy(), path, mode="overwrite")
+        version_before = DeltaTable(path).version()
+    original = pl.LazyFrame.sink_delta
+    called = []
+
+    def detecting(self, *args, **kwargs):
+        called.append(True)
+        return original(self, *args, **kwargs)
+
+    with patch.object(pl.LazyFrame, "sink_delta", detecting):
+        assert cpl.sink_delta(SAMPLE.lazy(), path, mode=case.mode, use_polars_sink=True) is None
+    assert called
+    assert_frame_equal(cpl.scan_delta(path).collect(), case.expected, check_row_order=False)
+    assert _description_mapping(path) == SAMPLE_MAPPING
+    assert DeltaTable(path).version() == version_before + case.commits
+
+
+def test_sink_delta_does_not_use_the_polars_sink_by_default(tmp_path):
+    with patch.object(pl.LazyFrame, "sink_delta", side_effect=AssertionError("the polars sink was called")):
+        cpl.sink_delta(SAMPLE.lazy(), str(tmp_path / "t"), mode="append")
+
+
+def test_use_polars_sink_merges_the_translated_rows(tmp_path):
+    path = str(tmp_path / "t")
+    cpl.sink_delta(EXISTING.lazy(), path, mode="overwrite")
+    merger = cpl.sink_delta(
+        SAMPLE.with_columns(pl.col("value") + 1).lazy(),
+        path,
+        mode="merge",
+        use_polars_sink=True,
+        delta_merge_options={"predicate": "s.ts = t.ts", "source_alias": "s", "target_alias": "t"},
+    )
+    merger.when_matched_update_all().when_not_matched_insert_all().execute()
+    assert_frame_equal(cpl.scan_delta(path).collect(), SAMPLE.with_columns(pl.col("value") + 1), check_row_order=False)
+    assert _description_mapping(path) == SAMPLE_MAPPING
+
+
+def test_use_polars_sink_rejects_a_chunk_size(tmp_path):
+    with pytest.raises(ValueError, match="chunk_size cannot be set with use_polars_sink=True"):
+        cpl.sink_delta(SAMPLE.lazy(), str(tmp_path / "t"), mode="append", use_polars_sink=True, chunk_size=2)
 
 
 def test_scan_delta_invalid_block_raises(tmp_path):
@@ -361,9 +442,6 @@ class DeltaScanCase:
     query: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None
     # the filter must reach the scan (``SELECTION`` and no ``FILTER`` in the plan)
     check_plan: bool = False
-    # how the partitions were used: "not_attempted" (no partition pruning), "attempted", or "without_partition_filters"
-    # (files were listed with no partition filter)
-    partition_listing: str | None = None
     # a filter for rows the scan may return as well, depending on the Polars version
     may_also_return: pl.Expr | None = None
     # keyword arguments for ``scan_delta``
@@ -373,20 +451,15 @@ class DeltaScanCase:
 PREDICATES = [
     DeltaScanCase("delta_predicate_rewrite_datetime", table="sample", predicate=pl.col("ts") >= datetime(2025, 1, 1, 2), check_plan=True),
     DeltaScanCase("delta_predicate_rewrite_duration", table="sample", predicate=pl.col("dur_ms") < timedelta(milliseconds=2000), check_plan=True),
-    DeltaScanCase(
-        "scan_delta_no_pushdown_calls_file_uris",
-        table="partitioned",
-        predicate=pl.col("p") == "A",
-        partition_listing="not_attempted",
-        scan_options={"pushdown_predicate_deltalake": False},
-    ),
-    DeltaScanCase(
-        "scan_delta_pushdown_calls_file_uris",
-        table="partitioned",
-        predicate=pl.col("p") == "A",
-        partition_listing="attempted",
-        scan_options={"pushdown_predicate_deltalake": True},
-    ),
+    *[
+        DeltaScanCase(
+            f"delta_partition_pushdown_eq-{'deltalake_pushdown' if pushdown else 'no_deltalake_pushdown'}",
+            table="partitioned",
+            predicate=pl.col("p") == "A",
+            scan_options={"pushdown_predicate_deltalake": pushdown},
+        )
+        for pushdown in (False, True)
+    ],
     DeltaScanCase("delta_partition_pushdown_eq", table="partitioned", predicate=pl.col("p") == "A"),
     DeltaScanCase("delta_partition_pushdown_eq-cast_literal", table="partitioned", predicate=pl.col("p") == pl.lit("A").cast(pl.Utf8)),
     DeltaScanCase("delta_partition_pushdown_in", table="partitioned", predicate=pl.col("p").is_in(["B"])),
@@ -396,7 +469,6 @@ PREDICATES = [
         "delta_partition_pushdown_all_unsupported_ops_fallback",
         table="partitioned",
         predicate=pl.col("p") < "B",
-        partition_listing="without_partition_filters",
         may_also_return=pl.col("p").is_null(),
         scan_options={"pushdown_predicate_deltalake": True},
     ),
@@ -404,7 +476,6 @@ PREDICATES = [
         "delta_partition_pushdown_mixed_or_clause_unsafe_prune",
         table="partitioned",
         predicate=(pl.col("p") < "B") | (pl.col("p") == "B") | pl.col("p").is_null(),
-        partition_listing="without_partition_filters",
         scan_options={"pushdown_predicate_deltalake": True},
     ),
     DeltaScanCase("delta_partition_pushdown_not_in", table="partitioned", predicate=~pl.col("p").is_in(["A"]) | pl.col("p").is_null()),
@@ -480,20 +551,7 @@ PREDICATES = [
 
 
 @pytest.mark.parametrize("case", as_params(PREDICATES))
-def test_scan_delta_matches_polars(delta_tables, monkeypatch, case: DeltaScanCase):
-    calls = {"partition_uris": 0, "file_uris_filters": []}
-    get_uris, file_uris = delta_io._get_partition_uris, DeltaTable.file_uris
-
-    def spy_uris(*args, **kwargs):
-        calls["partition_uris"] += 1
-        return get_uris(*args, **kwargs)
-
-    def spy_file_uris(self, *args, **kwargs):
-        calls["file_uris_filters"].append(kwargs.get("partition_filters"))
-        return file_uris(self, *args, **kwargs)
-
-    monkeypatch.setattr(delta_io, "_get_partition_uris", spy_uris)
-    monkeypatch.setattr(DeltaTable, "file_uris", spy_file_uris)
+def test_scan_delta_matches_polars(delta_tables, case: DeltaScanCase):
     op = case.query or (lambda lf: lf)
     lf = cpl.scan_delta(delta_tables[case.table], credential_provider=None, **case.scan_options)
     native = TABLES[case.table][0].lazy()
@@ -512,19 +570,90 @@ def test_scan_delta_matches_polars(delta_tables, monkeypatch, case: DeltaScanCas
         )
     if case.check_plan:
         assert_translated_text(lf.filter(case.predicate).explain(), "SELECTION", omits="FILTER")
-    if case.partition_listing == "not_attempted":
-        assert calls["partition_uris"] == 0
-    elif case.partition_listing == "attempted":
-        assert calls["partition_uris"] >= 1
-    elif case.partition_listing == "without_partition_filters":
-        assert None in calls["file_uris_filters"]
 
 
-def test_delta_partition_pushdown_datetime_mapped_eq_prunes_uris(delta_tables):
-    """An equality on a datetime partition column lists only the matching partition's files."""
-    dt = DeltaTable(delta_tables["ts_partitioned"])
-    pruned = _get_partition_uris(dt, pl.col("ts") == pl.lit(_JAN_1_2025 + timedelta(seconds=1)).cast(NANOSECOND_DATETIME), mapping=None)
-    assert 1 <= len(pruned) < len(dt.file_uris())
+@pytest.mark.skipif(not POLARS_PRUNES_DELTA_FILES, reason="before Polars 1.40 scan_delta lists the files of the matching partitions itself")
+def test_scan_delta_leaves_file_skipping_to_polars(delta_tables, monkeypatch):
+    """From Polars 1.40 a filter on a partition column is not turned into a deltalake partition filter."""
+    file_uris, filters = DeltaTable.file_uris, []
+
+    def spy_file_uris(self, *args, **kwargs):
+        filters.append((args, kwargs))
+        return file_uris(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeltaTable, "file_uris", spy_file_uris)
+    out = cpl.scan_delta(delta_tables["partitioned"], credential_provider=None).filter(pl.col("p") == "A").collect()
+    assert sorted(out["x"]) == [1, 2]
+    assert filters and all(call == ((), {}) for call in filters)
+
+
+def _write_one_file_per_row(path: str, *, partitioned: bool) -> None:
+    """A table of four files with one row each: ``ts`` is a nanosecond datetime, stored as an integer, and ``v`` is 0 to 3."""
+    frame = pl.DataFrame({"ts": _consecutive_seconds(4), "v": range(4)})
+    if partitioned:
+        cpl.sink_delta(frame.lazy(), path, mode="overwrite", delta_write_options={"partition_by": ["ts"]})
+    else:
+        for row in frame.iter_slices(1):
+            cpl.sink_delta(row.lazy(), path, mode="append")
+
+
+def _write_text_partitions(path: str) -> None:
+    write_deltalake(path, pl.DataFrame({"p": ["A", "B", "C", "D"], "v": range(4)}).to_arrow(), partition_by=["p"])
+
+
+@dataclass(frozen=True)
+class FileSkippingCase:
+    """A table of four files, one row each (``v`` is 0 to 3), and a filter that only the row ``keeps`` matches."""
+
+    id: str
+    _: KW_ONLY
+    write: Callable[[str], None]
+    predicate: pl.Expr
+    keeps: int
+
+
+_SECOND_3 = datetime(2025, 1, 1, 0, 0, 3)
+FILE_SKIPPING = [
+    FileSkippingCase("text_partition_eq", write=_write_text_partitions, predicate=pl.col("p") == "B", keeps=1),
+    FileSkippingCase(
+        "mapped_ns_partition_eq",
+        write=lambda path: _write_one_file_per_row(path, partitioned=True),
+        predicate=pl.col("ts") == datetime(2025, 1, 1, 0, 0, 1),
+        keeps=1,
+    ),
+    FileSkippingCase(
+        "mapped_ns_partition_range", write=lambda path: _write_one_file_per_row(path, partitioned=True), predicate=pl.col("ts") >= _SECOND_3, keeps=3
+    ),
+    # not a partition column: the files are skipped by the minimum and maximum the Delta log holds for each
+    FileSkippingCase(
+        "mapped_ns_column_statistics",
+        write=lambda path: _write_one_file_per_row(path, partitioned=False),
+        predicate=pl.col("ts") >= _SECOND_3,
+        keeps=3,
+    ),
+]
+
+
+@pytest.mark.skipif(not POLARS_PRUNES_DELTA_FILES, reason="before Polars 1.40 scan_delta prunes files itself (test_delta_pruning_pre_1_40.py)")
+@pytest.mark.parametrize("case", as_params(FILE_SKIPPING))
+def test_scan_delta_skips_the_files_a_filter_cannot_match(tmp_path, case: FileSkippingCase):
+    """The files the filter cannot match are deleted, so the filtered read only succeeds if the filter reaches
+    ``pl.scan_delta`` (translated to the stored integers for a mapped column) and those files are never opened.
+
+    The files are deleted and not overwritten with junk: on Polars 2.0 to 2.2 ``pl.scan_delta(...).collect_batches()``
+    returns no rows and no error for a table with a junk file, so a junk file opened by mistake could go unnoticed.
+    """
+    path = str(tmp_path / "t")
+    case.write(path)
+    uris = DeltaTable(path).file_uris()
+    skipped = [uri for uri in uris if pl.read_parquet(uri, hive_partitioning=False)["v"].to_list() != [case.keeps]]
+    assert len(uris) == 4 and len(skipped) == 3
+    for uri in skipped:
+        os.remove(uri)
+    lf = cpl.scan_delta(path, credential_provider=None)
+    with pytest.raises(POLARS_ERRORS):
+        lf.collect()
+    assert lf.filter(case.predicate).collect()["v"].to_list() == [case.keeps]
 
 
 def test_delta_partition_pushdown_ne_keeps_empty_string(tmp_path):
@@ -535,7 +664,7 @@ def test_delta_partition_pushdown_ne_keeps_empty_string(tmp_path):
     """
     path = str(tmp_path / "t")
     write_deltalake(path, pl.DataFrame({"c": ["a", "", "b"], "i": [0, 1, 2]}).to_arrow(), mode="overwrite", partition_by=["c"])
-    expected = [2] if POLARS_READS_EMPTY_DELTA_PARTITIONS_AS_NULL else [1, 2]
+    expected = [2] if polars_has("reads_empty_delta_partitions_as_null") else [1, 2]
     assert sorted(cpl.scan_delta(path, credential_provider=None).filter(pl.col("c") != "a").collect()["i"]) == expected
 
 

@@ -15,7 +15,7 @@ import pytest
 from polars.testing import assert_frame_equal
 
 import polars_io_tools as cpl
-from polars_io_tools._compat import POLARS_HAS_COLLECT_BATCHES, POLARS_HAS_LAZYFRAME_RESOLVER
+from polars_io_tools._compat import POLARS_HAS_LAZYFRAME_RESOLVER
 from polars_io_tools.testing import io_source_assert
 from polars_io_tools.tests.helpers.cases import as_params
 from polars_io_tools.tests.helpers.pickling import pickle_round_trip
@@ -463,7 +463,6 @@ def test_concat_named_pruning_matches_concat(case: PruningMatchesConcatCase):
     assert_frame_equal(cpl.concat_named(case.lf_dict, ["k"], **case.kwargs).filter(case.pred).collect(), expected)
 
 
-@pytest.mark.skipif(not POLARS_HAS_COLLECT_BATCHES, reason="collect_batches requires Polars >= 1.34.0")
 def test_collect_batches_concat_named_yields_equal():
     lf1 = pl.LazyFrame({"a": [1, 2, 3], "b": [10, 20, 30]})
     lf2 = pl.LazyFrame({"a": [4, 5, 6], "b": [40, 50, 60]})
