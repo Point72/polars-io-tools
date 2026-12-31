@@ -79,6 +79,23 @@ ZONED = pl.DataFrame(
 # Delta stores a microsecond timestamp in UTC as it is.
 ZONED_MAPPING = {name: dtype for name, dtype in ZONED_DTYPES.items() if name != "us_utc"}
 
+# Temporal types inside lists and structs, with a nanosecond part, a time zone and a null.
+NESTED = pl.DataFrame(
+    {
+        "ns": pl.Series([1_705_311_000_123_456_789, None]).cast(NANOSECOND_DATETIME),
+        "ny": _zoned([datetime(2024, 1, 15, 9, 30), datetime(2024, 7, 15, 16, 0)], pl.Datetime("us", NEW_YORK)),
+        "dur": pl.Series([1000, 2000], dtype=MILLISECOND_DURATION),
+        "t": [time(9, 30), time(16, 0)],
+        "x": [1, 2],
+    }
+).select(
+    pl.concat_list("ns").alias("list"),
+    pl.struct("ny", "dur", "t", "x").alias("struct"),
+    pl.concat_list(pl.struct("ns", "x")).alias("list_of_structs"),
+    pl.concat_list("x").alias("plain"),
+)
+NESTED_MAPPING = {name: dtype for name, dtype in NESTED.schema.items() if name != "plain"}
+
 
 @dataclass(frozen=True)
 class LogicalMappingCase:
@@ -97,6 +114,7 @@ class LogicalMappingCase:
             LogicalMappingCase("infer_logical_mapping_from_schema_basic", df=SAMPLE, mapping=SAMPLE_MAPPING),
             LogicalMappingCase("infer_logical_mapping_ignores_non_temporal", df=pl.DataFrame({"x": [1, 2], "y": ["a", "b"]}), mapping={}),
             LogicalMappingCase("infer_logical_mapping_keeps_time_zones", df=ZONED, mapping=ZONED_MAPPING),
+            LogicalMappingCase("infer_logical_mapping_of_nested_temporal_types", df=NESTED, mapping=NESTED_MAPPING),
         ]
     ),
 )
@@ -116,7 +134,7 @@ def _description_mapping(path: str) -> dict | None:
     payload = extract_description_block(desc, _MAPPING_BLOCK_TAG) if desc else None
     if payload is not None:
         assert_translated_text(desc, [f"[{_MAPPING_BLOCK_TAG}:begin]", f"[{_MAPPING_BLOCK_TAG}:end]"])
-    return None if payload is None else metadata_to_mapping(base64.b64decode(payload))
+    return None if payload is None else metadata_to_mapping(base64.b64decode(payload), pl.Schema(DeltaTable(path).schema()))
 
 
 @dataclass(frozen=True)
@@ -171,6 +189,7 @@ ROUNDTRIPS = [
         expected_mapping={"ts_ns": NANOSECOND_DATETIME},
     ),
     DeltaRoundtripCase("delta_streaming_write_batches", frame=SAMPLE, expected_mapping=SAMPLE_MAPPING, sink_options={"chunk_size": 2}),
+    DeltaRoundtripCase("nested_temporal_types_roundtrip", frame=NESTED, expected_mapping=NESTED_MAPPING),
     *[
         DeltaRoundtripCase(
             f"zoned_datetimes_keep_their_time_zone-{'deltalake_pushdown' if pushdown else 'no_deltalake_pushdown'}",
@@ -210,6 +229,100 @@ def test_roundtrip(tmp_path, case: DeltaRoundtripCase):
     case.sink(case.frame.lazy(), path, mode="overwrite", **case.sink_options)
     assert_frame_equal(cpl.scan_delta(path, **case.scan_options).collect(), case.frame)
     assert _description_mapping(path) == case.expected_mapping
+
+
+_TIMES = [datetime(2024, 1, 15, 9, 30), datetime(2024, 7, 15, 16, 0)]
+_SECONDS = [timedelta(seconds=1), timedelta(seconds=2)]
+
+
+@dataclass(frozen=True)
+class ExistingTableCase:
+    """A column written to an existing Delta table that holds it with another type."""
+
+    id: str
+    _: KW_ONLY
+    # the column the table is created with
+    table: pl.Series
+    # the column of the frame written to the table next
+    written: pl.Series
+    mode: str = "append"
+    # the column read afterwards; None: the write raises and the table is left as it was
+    want: pl.Series | None
+
+
+EXISTING_TABLE_WRITES = [
+    ExistingTableCase(
+        "append_casts_a_coarser_datetime",
+        table=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+        want=pl.Series(_TIMES * 2, dtype=pl.Datetime("ns")),
+    ),
+    ExistingTableCase(
+        "append_converts_another_time_zone",
+        table=_zoned(_TIMES, pl.Datetime("ns", NEW_YORK)),
+        written=_zoned(_TIMES, pl.Datetime("ns", "UTC")),
+        want=pl.concat([_zoned(_TIMES, pl.Datetime("ns", NEW_YORK)), _zoned(_TIMES, pl.Datetime("ns", "UTC")).dt.convert_time_zone(NEW_YORK)]),
+    ),
+    ExistingTableCase(
+        "append_casts_a_coarser_duration",
+        table=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+        written=pl.Series(_SECONDS, dtype=pl.Duration("ms")),
+        want=pl.Series(_SECONDS * 2, dtype=pl.Duration("ns")),
+    ),
+    ExistingTableCase(
+        "append_refuses_a_finer_datetime",
+        table=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        want=None,
+    ),
+    ExistingTableCase(
+        "append_refuses_a_datetime_without_the_time_zone",
+        table=_zoned(_TIMES, pl.Datetime("ns", NEW_YORK)),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        want=None,
+    ),
+    ExistingTableCase(
+        "append_refuses_a_duration_for_integers", table=pl.Series([5, 6]), written=pl.Series(_SECONDS, dtype=pl.Duration("ns")), want=None
+    ),
+    ExistingTableCase(
+        "append_refuses_integers_for_a_duration", table=pl.Series(_SECONDS, dtype=pl.Duration("ns")), written=pl.Series([5, 6]), want=None
+    ),
+    ExistingTableCase(
+        "overwrite_replaces_the_mapping",
+        table=pl.Series(_TIMES, dtype=pl.Datetime("ns")),
+        written=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+        mode="overwrite",
+        want=pl.Series(_TIMES, dtype=pl.Datetime("ms")),
+    ),
+    ExistingTableCase(
+        "overwrite_removes_the_mapping",
+        table=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+        written=pl.Series([5, 6]),
+        mode="overwrite",
+        want=pl.Series([5, 6]),
+    ),
+    ExistingTableCase(
+        "overwrite_adds_the_mapping",
+        table=pl.Series([5, 6]),
+        written=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+        mode="overwrite",
+        want=pl.Series(_SECONDS, dtype=pl.Duration("ns")),
+    ),
+]
+
+
+@pytest.mark.parametrize("case", as_params(EXISTING_TABLE_WRITES))
+def test_sink_delta_to_an_existing_table_of_another_type(tmp_path, case: ExistingTableCase):
+    path = str(tmp_path / "t")
+    cpl.sink_delta(pl.DataFrame({"c": case.table}).lazy(), path)
+    frame = pl.DataFrame({"c": case.written}).lazy()
+    if case.want is None:
+        with pytest.raises(ValueError, match="cannot add column 'c'"):
+            cpl.sink_delta(frame, path, mode=case.mode)
+    else:
+        cpl.sink_delta(frame, path, mode=case.mode)
+    want = pl.DataFrame({"c": case.table if case.want is None else case.want})
+    assert_frame_equal(cpl.scan_delta(path, credential_provider=None).collect().sort("c"), want.sort("c"))
 
 
 @dataclass(frozen=True)
